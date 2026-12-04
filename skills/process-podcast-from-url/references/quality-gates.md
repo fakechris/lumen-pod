@@ -6,7 +6,7 @@
 |---|---|---|
 | G1 | 标题与内容匹配 | 重写标题（原标题存入 shownotes） |
 | G2 | 封面非黑、非缺失 | 跳黑帧抽帧替换（`scripts/thumbnail.py`） |
-| G3 | 转写时长与源时长一致 | 排查 ASR 截断，必要时重转 |
+| G3 | 转写完整：时长覆盖、无幻觉行、词级时间戳合法 | 排查 ASR 截断，必要时重转；修转写构建器 |
 | G4 | 说话人标签已还原 | 按 speaker-mapping 规则修复 |
 | G5 | 时间戳格式合规 | 按 article-golden-rules 规则修复 |
 | G6 | 媒体文件完整性 | 重下/重传，确认 `complete: true` |
@@ -53,6 +53,19 @@ python3 scripts/thumbnail.py extract /tmp/lumen-pod/<ID>.mp4 -o /tmp/lumen-pod/<
 
 删除后重新按覆盖时长判定一次（幻觉行通常也拉偏覆盖）。正常正文不得误删——黑名单词出现在 >30 字符或 >4s 的句子里时保留。
 
+### 词级时间戳结构校验
+
+转写一生成（含字幕快车道解析出的转写）就跑，发布前对最终 JSON 再跑一次。逐句检查 `transcript.paragraphs[].sentences[]`：
+
+1. `words[]` 非空；
+2. 每个词有 `id`、`text`、`start`、`end`（秒），且 `start < end`；
+3. 时间落在 `[0, source.duration]` 内；
+4. 所有句子的词按顺序摊平后 `start` 单调不减（上一句末词的 `start` ≤ 下一句首词的 `start`）。
+
+任何一条不过 → 停下修转写构建器，不要发布。空 `words[]` 不是小瑕疵：服务端按每段首/末词的时间给章节切转写，没有词的段落被当成 0 秒，**第一章之后的所有章节都切出空片段**，deep read 只能拿章节摘要硬写，引文时间戳也全塌成段首（2026-11-05：24 条 episode 带着空 `words` 入库）。
+
+只有标点、没有语音内容的句子（分句器把上一句句号重复切出的孤立 `。`）且没有 highlights 引用它 → 可以删除，同时删掉它在 `translations.*` 里的条目；**保留其余句子 id，不要重新编号**（`highlights[].cueId` 与 translations 都按句子 id 引用）。删完重跑上面的校验和翻译对齐校验。
+
 ## G4 说话人标签
 
 转写里残留 `SPEAKER_00`/`Speaker A` 时，按 `references/speaker-mapping.md` 从标题/作者/简介还原真名；无法还原且只有单说话人时统一为 `Host`，多说话人无法还原才保留编号。见 speaker-mapping.md。
@@ -66,5 +79,5 @@ python3 scripts/thumbnail.py extract /tmp/lumen-pod/<ID>.mp4 -o /tmp/lumen-pod/<
 ## G6 媒体完整性
 
 - 音频上传：单片响应 `complete` 必须为 true；分片时最后一片的响应必须带 `audioPaths` 且长度 = total；
-- `ffprobe` 时长与 info.json `duration` 偏差 < 5%；
+- `ffprobe` 时长与 info.json `duration` 偏差 < 5%；偏短且下载用的是 YouTube format 18 → 是已知的定点截断，重下同一流无意义，换纯音频 itag（download-playbook.md §YouTube）；
 - 上传后 `GET /api/episodes/<id>` 确认 `source.audioPaths`（或 `audioPath`）与 `thumbnailUrl` 已落库。

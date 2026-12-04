@@ -37,6 +37,13 @@ yt-dlp 对 B 站经常被 412（风控）。按序尝试：
 ### YouTube
 - 匿名优先：YouTube 对登录会话只发需要 token 的 web 播放器，**匿名播放器反而常给直链**（乔木经验）。所以先裸试，遇到 "Sign in to confirm you're not a bot" 再带 cookies 重试。
 - 字幕直连：`--write-subs --write-auto-subs --sub-langs "en.*,zh.*,ja.*" --sub-format "json3/vtt/srt" --skip-download` 命中字幕时跳过音频下载与 ASR（最快路径）。
+- **JS 运行时**：yt-dlp 2026.11.23 靠 JS 解 YouTube 播放器挑战，默认找 deno（或 `--js-runtimes node`）。没有运行时会退化到精简客户端集，日志出现 `No supported JavaScript runtime` 警告，格式可能缺失。
+- **客户端名会过期**：`--extractor-args "youtube:player_client=<name>"` 里的名字若当前版本不支持，yt-dlp 只打一条 `Skipping unsupported client "<name>"` 警告，然后**静默回落默认客户端**（`android_creator` 在 2026.11.23 已不存在）。指定客户端后在日志里确认没有这条警告，否则你以为在测 B，实际跑的还是默认集。
+- **流选择与 format 18 定点截断**：默认客户端不给直链时，常只剩 format 18（360p 合流）可下，音频从视频里抽。format 18 会在**同一视频的固定字节数处截断**（Joe Armstrong `lKXe3HUG2l4`：1,081,283 字节；Bret Victor `oUaOucZRlmE`：1,191,049 字节——换客户端、换 IP、换直链、断点续传，每次都断在同一处）。同一字节数复现即为此类截断，重试无意义：`-F` 列格式，改拿**纯音频 itag**（`-f ba` / `140` / `139`；带 `-N` 后缀的是多音轨变体，取原声那条），下完用 `ffprobe` 核对时长（G6）。
+- **限速**：bot 校验 → 等 20 秒重试；429 → 冷却 10 分钟。字幕只取需要的语言，并发拉多语言字幕会触发 429。优先 IPv4（`--force-ipv4`），本机到 googlevideo 的 IPv6 明显更慢。
+
+### X / Twitter
+yt-dlp 常选中一条 ~28 KB/s 的 HLS 音频流，能爬几个小时。卡住就 `-F` 改拿直链 http mp4 变体（2026-11-08：3h46m 的 X 视频，136 MB 直链约 30 秒下完）。
 
 ### 小宇宙 / 播客 RSS
 - 页面或 RSS 里的 `mediaUrl`（如 `media.xyzcdn.net/*.m4a`）是直链，直接 `curl -L` 或 yt-dlp 均可，无需登录。
@@ -72,6 +79,11 @@ yt-dlp 对 B 站经常被 412（风控）。按序尝试：
 | `does not pass filter` | 直播 / DRM | 报告，停止 |
 | HTTP 412（B站） | 风控 | 降级链 2→3 |
 | `Sign in to confirm` | 需要登录 | 带 cookies 重试一次 |
+| `Skipping unsupported client "…"`（yt-dlp） | 客户端名在当前版本已不存在，已静默回落默认客户端 | 改用当前支持的客户端名或 `player_client=all`，按 itag 选流 |
+| `No supported JavaScript runtime`（yt-dlp） | 缺 JS 运行时，YouTube 格式可能缺失 | 装 deno 或加 `--js-runtimes node` |
+| HTTP 429 | 平台限速 | 冷却 10 分钟；字幕只取需要的语言 |
+| 下载在同一字节数处中断 / 时长明显偏短 | YouTube format 18 定点截断 | 不重试，换纯音频 itag |
+| HLS 下载极慢（X） | 选到了慢 HLS 流 | `-F` 改拿直链 http mp4 |
 | `requested format is not available` | 平台限制该视频 | 报告，停止 |
 | `video unavailable` / `private` | 视频不存在或私享 | 报告，停止 |
 | 下载文件 0 字节 / duration 缺失 | 下载损坏 | 重试一次，再失败写 error sidecar |

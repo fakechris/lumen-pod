@@ -14,10 +14,10 @@ You are an agent that takes one URL and turns it into one published Lumen Pod Ep
 
 ## What you must have before you start
 
-1. **yt-dlp** and **ffmpeg/ffprobe** on the box. Test: `yt-dlp --version && ffmpeg -version 2>&1 | head -1`.
-2. **Lumen Pod MCP server connected** (see Step 0). The agent runtime injects it as a tool. If the tool is missing, stop and tell the person: "lumen-pod MCP is not connected — add it to `.pi/agent/mcp.json` or the equivalent client config; required command: `lumen-pod mcp` over stdio."
+1. **yt-dlp** and **ffmpeg/ffprobe** on the box. Test: `yt-dlp --version && ffmpeg -version 2>&1 | head -1`. Keep yt-dlp current and give it a **JS runtime** — yt-dlp 2026.11.23 solves YouTube's player challenges with deno (default) or `--js-runtimes node`; without one only a reduced client set is tried and formats may be missing.
+2. **Lumen Pod MCP server connected** (see Step 0). The agent runtime injects it as a tool. A runtime that cannot host the MCP server (such as the worker box this skill runs on) uses the **REST equivalents** in `references/transcript-schema.md` § REST equivalents instead — they need only `LUMEN_POD_API_TOKEN`. Only when neither is available, stop and tell the person: "lumen-pod MCP is not connected — add it to `.pi/agent/mcp.json` or the equivalent client config; required command: `lumen-pod mcp` over stdio."
 3. **An API token for Lumen Pod** in the env as `LUMEN_POD_API_TOKEN`. If missing, stop and tell the person to paste a token; do **not** ask the user to send the token in chat — they save it into the agent's secret store.
-4. **Local SenseVoice fallback path** available: `/home/box/tools/sensevoice/.venv/bin/python /home/box/tools/sensevoice/transcribe.py INPUT -o PREFIX --language auto`, with model `/home/box/models/sensevoice/model.int8.onnx` and VAD `/home/box/models/silero_vad.onnx`. This is the default; you only need the Volcengine fallback path when local fails.
+4. **Local SenseVoice fallback path** available: `/home/box/tools/sensevoice/.venv/bin/python /home/box/tools/sensevoice/transcribe.py INPUT -o PREFIX --language auto`, with model `/home/box/models/sensevoice/model.int8.onnx` and VAD `/home/box/models/silero_vad.onnx`. This is the default; you only need the Volcengine fallback path when local fails. On the box that runs this skill the checkout is at `~/workspace/tools/sensevoice/` (run `~/workspace/tools/sensevoice-venv/bin/python ~/workspace/tools/sensevoice/transcribe.py`). **Long files must be chunked at 480 s and the timestamps merged** — a whole-file transcription of a 65-minute file silently exits at ~22% with no error (it then surfaces as a G3 coverage failure).
 5. **Volcengine Doubao ASR credentials** in the env: `VOLCENGINE_ASR_API_KEY` (or, for the old console, `VOLCENGINE_ASR_APP_ID` + `VOLCENGINE_ASR_ACCESS_TOKEN`). Missing? Run the volcano setup guide (`references/volcano-setup.md`).
 6. This skill's own scripts — `scripts/thumbnail.py` needs only ffmpeg/ffprobe.
 
@@ -31,6 +31,15 @@ Call `pod_exists` with the source URL. If the response is `{"exists": true}`, st
 - a link to view it
 
 播客单集还知道 RSS `<guid>` 或已下载音频的 sha1 时，把它们一并传入（`pod_exists` 支持 `guid` / `sha1` 可选参数）——同一集换 URL 分发也会被内容键命中。
+
+**No MCP server in this runtime** → the REST equivalent. Send a browser-like `User-Agent` (curl's default passes; Cloudflare answers `Python-urllib` with 403 / error 1010):
+
+```bash
+curl -s -A "Mozilla/5.0" -H "Authorization: Bearer $LUMEN_POD_API_TOKEN" \
+  "https://pod.lumenopen.com/api/episodes/lookup?url=<URL-encoded source URL>&guid=<guid>&sha1=<sha1>"
+```
+
+`200` returns the existing episode (stop and report it); `404` means it is new. `guid` / `sha1` are optional and have the same semantics as `pod_exists`. On the REST publish path this check is the **only** duplicate guard — `POST /api/episodes` does not dedupe server-side, and skipping Step 0 is what caused the 2026-10-30 duplicate re-download.
 
 Do not re-process. Do not ask the user to confirm.
 
@@ -70,6 +79,8 @@ Detect platform from the URL into `source.platform`:
 
 If a subtitle file was written (`.json3`/`.vtt`/`.srt`), parse it into the lumen-pod `Transcript` shape (see `references/transcript-schema.md`) and set `processing.asrEngine = "youtube-subs"`. Skip Steps 2–3.
 
+**YouTube auto-generated subs are rolling windows**, not one cue per sentence: each cue re-displays the previous lines and its duration runs into the cues that follow. Keep only each cue's new line, anchor every sentence on its cue **start** (sentence `end` = next sentence `start`, last sentence = `source.duration`, word times interpolated evenly) and drop cues starting past `source.duration`. Cutting sentences by cue start + duration fails the G3 word-timestamp check on every long video (2026-11-22: 1,253 and 3,417 violations on two runs; 0 after switching to this method). Full method: `references/transcript-schema.md` § YouTube auto-generated subs.
+
 If no usable subtitle, continue to Step 2.
 
 ### Step 1a: Podcast official transcript fast track（podcast:transcript）
@@ -95,7 +106,7 @@ For **podcast** URLs (`platform` is `xiaoyuzhou`, `apple`, or `other` with an RS
 2. **另一平台登记进 `altSources[]`**：至少 `url` + `platform`，附该平台自身快照（`title` / `author` / `publishedAt` / `duration` / `description`）。Shape 见 `references/transcript-schema.md`。
 3. **`embedPreference = "twitter"`**：同为 X + YouTube 时显式设置，前端优先渲染 X 视频嵌入（不设置时内置顺序也是 X 优先，显式写以防默认变化）。
 4. **时间轴只有一条**：转写、章节、highlights 全部对齐主 `source` 的时长。两平台时长差 <1%（如 2654.5s vs 2655s）忽略不计。
-5. **幂等**：`pod_exists` 对 `altSources` 里的 URL 也会命中——twin 的任一 URL 已发布过都会拦下，不会产出重复 episode。
+5. **幂等**：对**两个 URL 各查一次**（Step 0）——`pod_exists` / REST lookup 会对既有 episode 的主 URL 和 `altSources` 匹配，twin 的任一 URL 已发布过都会命中。`pod_publish` 自己只拿主 `source.url` 查重，所以这一步不能省。
 
 只有单一来源时完全跳过本步，行为不变。
 
@@ -106,6 +117,7 @@ Read `references/download-playbook.md` and apply it. The short version:
 - Always run yt-dlp with the hardened baseline: `--ignore-config --no-playlist --match-filter '!is_live & !has_drm' --socket-timeout 30 --retries 3` and the H.264+AAC-first format chain. `does not pass filter` = 直播/DRM，报告后停止，不重试。
 - **B 站**：yt-dlp 裸试 → 带 cookies 重试（`--cookies-from-browser` 或 cookies.txt）→ `bili audio "<BV>"` → 写 error sidecar 停止。HTTP 412 = 风控，直接进入下一步降级。
 - **YouTube**：先匿名试（匿名播放器常给直链），遇到 "Sign in to confirm" 再带 cookies 重试一次。
+- **YouTube 下载在同一字节数处截断**（format 18 的已知现象，换客户端/换 IP/续传都断在同一处）→ 不要重试，`-F` 列格式改拿纯音频 itag（`-f ba` / `139` / `140`）；细则与限速处理见 download-playbook.md §YouTube。
 - **小宇宙等播客直链**：直接 `curl -L`。
 - 抖音/视频号/小红书需要页面签名直链，无浏览器环境不支持——明确报告，不要硬啃。
 
@@ -154,7 +166,7 @@ Run all six gates from `references/quality-gates.md`. Summary (details and fix p
 
 - **G1 标题匹配**：`source.title` 必须概括转写内容；营销号式/答非所问的标题要重写（≤60 字），原标题以 `> 原标题：...` 前置进 shownotes。
 - **G2 封面**：`python3 scripts/thumbnail.py check "<thumbnailUrl>"`。判黑或缺图且有视频文件时，`extract` 跳过片头黑帧抽一帧备用（发布后上传，见 Step 7）。
-- **G3 转写完整（含幻觉过滤）**：转写覆盖时长 vs `duration` 偏差 >10%，或文本量 sanity 不达标 → 重跑转写；入库前删除幻觉黑名单行/相邻重复行/音乐括注行（细则见 quality-gates.md G3）。
+- **G3 转写完整（含幻觉过滤 + 词级时间戳）**：转写覆盖时长 vs `duration` 偏差 >10%，或文本量 sanity 不达标 → 重跑转写；入库前删除幻觉黑名单行/相邻重复行/音乐括注行；每句 `words[]` 非空、`start < end`、跨集单调不减，否则停下修转写构建器（细则见 quality-gates.md G3）。
 - **G4 说话人**：无 `SPEAKER_00` 残留。
 - **G5 时间戳**：`[MM:SS]` / `[H:MM:SS]` 规范，无前导零小时；highlights 用句级时间。
 - **G6 媒体完整**：文件非 0 字节，`ffprobe` 时长与 `duration` 偏差 <5%。
@@ -254,6 +266,10 @@ Build the full `Episode` JSON per `references/transcript-schema.md`. Set:
   - 下载过音频：`{"type": "audio_sha1", "value": "<sha1>"}`，用 `shasum -a 1 /tmp/lumen-pod/<ID>.<ext> | awk '{print $1}'` 计算（**发布上传前的原始文件**，不是 16k 转码 wav）；
   - 形如 `contentKeys: [{"type":"guid","value":"..."},{"type":"audio_sha1","value":"..."}]`，整体替换语义（`pod_update` 同字段名）。
 
+**Pre-publish checks (blocking — do not publish while any fails):**
+- **Word timestamps (G3)**: re-run the check on the assembled JSON. Empty `words[]` is not a cosmetic defect — the server slices each chapter's transcript by the first/last word time of every paragraph, so a paragraph without words counts as 0 s and every chapter after the first gets an empty slice; deep reads are then written from summaries alone (2026-11-05 incident: 24 episodes were published with empty `words`).
+- **Size (REST publish only)**: `POST /api/episodes` rejects bodies over ~2 MB with 413. Do **not** empty `words` to fit — trim each sentence to its first + last word (keeping their real times), re-measure, and record the trim in the run dir. MCP `pod_publish` has no such limit.
+
 Publish via MCP:
 ```
 Call pod_publish with episode_json = <the full JSON above as a single string>
@@ -266,6 +282,8 @@ Expected response:
 
 Save the `id` — you need it for Step 7.
 
+**Post-publish verification:** `GET /api/episodes/<id>` (or `pod_get`) and confirm every sentence still has words and `article`, `summary`, `mindmap` and `highlights` are present. A `null` article is not a publish failure — regenerate it server-side with `POST /api/episodes/<id>/article` (body `{"lang": "<episode language>"}`).
+
 ## Step 7: Upload audio + thumbnail
 
 ### 7a. Audio (optional but recommended)
@@ -275,6 +293,8 @@ Call pod_upload_audio_guide with episode_id = <uuid from Step 6>
 ```
 
 The tool returns up-to-date curl templates. The size rule: **any single HTTP request must stay under 90 MB** — Cloudflare rejects bodies over 100 MB (413/502) before they reach the API.
+
+Before every upload, print the episode id and compare it with the id saved in Step 6 — never run a script with a hardcoded id from another episode (2026-11-05: one episode's audio landed on another's).
 
 **File ≤ 90 MB** — single upload:
 ```bash
@@ -372,6 +392,8 @@ If anything failed mid-way, report which step and the exact error. Do not apolog
 - **Quality gate unfixable (G1–G6)**: write `/tmp/lumen-pod/<ID>.error.json` naming the gate, the evidence, and stop.
 - **LLM returns no text (thinking_tokens exhausted)**: retry once with a tighter `max_tokens` (24,000 → 16,000). If still empty, publish the episode with `processing.status = "partial"` and `summary = null`, `chapters = []`, `article = null`. The transcript is the spine; the rest can be regenerated later.
 - **Audio upload > 200 MB**: transcode to `.mp3` first with `ffmpeg -i INPUT -codec:a libmp3lame -qscale:a 2 -y OUTPUT.mp3`. Reject 0-byte files.
+- **yt-dlp warns `Skipping unsupported client "<name>"`**: that client no longer exists in the installed yt-dlp (`android_creator` is gone in 2026.11.23) and the request silently ran with the default clients. Pick a currently supported name or `player_client=all`, then select the stream by itag (download-playbook.md §YouTube).
+- **HTTP 413 on REST publish**: apply the size check in Step 6; never publish with empty words.
 
 ## Output contract
 
