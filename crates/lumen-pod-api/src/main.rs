@@ -61,11 +61,37 @@ async fn run_mcp(database_url: &str) {
     }
 }
 
+/// Where the database lives, as it may be logged: scheme, host, port and database name.
+/// The user and password in the URL belong in the environment, never in the log, so a URL
+/// that does not parse the expected way is not printed at all.
+fn db_location(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    let (name, port) = host
+        .rsplit_once(':')
+        .map_or((host, None), |(name, port)| (name, Some(port)));
+    // A host carries a port, which is digits; anything else after the colon is a credential.
+    if name.is_empty()
+        || port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let database = tail.split(['?', '#']).next().unwrap_or("");
+    Some(format!("{scheme}://{host}{database}"))
+}
+
 async fn run_server(database_url: &str) {
     let store = Store::new(database_url)
         .await
         .expect("failed to connect to database");
-    tracing::info!(url = %database_url, "database connected");
+    match db_location(database_url) {
+        Some(location) => tracing::info!(location = %location, "database connected"),
+        None => tracing::info!("database connected"),
+    }
 
     let auth_config = auth::AuthConfig::from_env();
 
@@ -4680,6 +4706,38 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             formatted,
             "[11:33] Mark Zuckerberg: When you're doing MMA, you get 60 seconds between rounds. [11:51] You're completely exhausted. [1:06:27] And at the end of the hour we scale up. \n"
         );
+    }
+
+    #[test]
+    fn test_db_location_never_carries_credentials() {
+        // With a password, with a user only, without either: host and database only.
+        assert_eq!(
+            db_location("postgres://lumenpod:s3cret@db:5432/lumen").as_deref(),
+            Some("postgres://db:5432/lumen")
+        );
+        assert_eq!(
+            db_location("postgres://lumenpod@db.example.com/lumen?sslmode=require").as_deref(),
+            Some("postgres://db.example.com/lumen")
+        );
+        assert_eq!(
+            db_location("postgres://127.0.0.1:5488/lumen").as_deref(),
+            Some("postgres://127.0.0.1:5488/lumen")
+        );
+        // A raw '@' in the password cannot bring it back in.
+        assert_eq!(
+            db_location("postgres://u:p@ss@db:5432/lumen").as_deref(),
+            Some("postgres://db:5432/lumen")
+        );
+        // Anything that does not parse the expected way is not printed at all.
+        for other in [
+            "",
+            "db:5432/lumen",
+            "postgres:///lumen?host=/run/postgresql",
+            "postgres://u:pa/ss@db:5432/lumen",
+            "postgres://u:abc/lumen",
+        ] {
+            assert_eq!(db_location(other), None, "{other}");
+        }
     }
 
     #[test]
