@@ -108,9 +108,25 @@ async fn run_server(database_url: &str) {
     }
 
     let llm_config = LlmConfig::from_env();
-    if llm_config.api_key.is_some() {
-        tracing::info!(model = %llm_config.model, base = %llm_config.base_url, "LLM integration enabled");
+    // Before anything asks the LLM: fold the settings of INV-1295 into a profile, or find
+    // the record that says it has been done.
+    match migrate_legacy_llm_settings(&store, &llm_config).await {
+        Ok(Some(summary)) => tracing::info!(summary = %summary, "LLM settings migrated to a profile"),
+        Ok(None) => {}
+        Err(e) => tracing::warn!(
+            error = %e,
+            "LLM settings could not be migrated; generation uses the deployment's LLM_* variables until it can"
+        ),
     }
+    let llm_effective = resolve_effective_llm(&store, &llm_config).await;
+    tracing::info!(
+        profile = %llm_effective.profile,
+        model = %llm_effective.model,
+        base = %llm_effective.base_url,
+        key_env = %llm_effective.key_env,
+        key_set = llm_effective.api_key.is_some(),
+        "LLM configuration"
+    );
 
     // Ensure audio directory exists
     let audio_dir = std::env::var("AUDIO_DIR").unwrap_or_else(|_| "/data/audio".into());
@@ -236,9 +252,15 @@ async fn run_server(database_url: &str) {
             get(auth::list_invites).post(auth::create_invite),
         )
         .route(
-            "/api/admin/settings",
-            get(get_admin_settings).patch(update_admin_settings),
+            "/api/admin/llm/profiles",
+            get(list_llm_profiles).post(create_llm_profile),
         )
+        .route(
+            "/api/admin/llm/profiles/{id}",
+            axum::routing::patch(update_llm_profile).delete(delete_llm_profile),
+        )
+        .route("/api/admin/llm/profiles/{id}/activate", axum::routing::post(activate_llm_profile))
+        .route("/api/admin/llm/profiles/{id}/model", axum::routing::patch(set_llm_profile_model))
         .route("/api/admin/llm/models", get(list_admin_llm_models))
         .route(
             "/api/admin/tokens",
@@ -322,23 +344,411 @@ fn epoch_ms() -> u64 {
 
 // ---- LLM Config (Anthropic Messages API) ----
 
-#[derive(Clone)]
+const DEFAULT_LLM_BASE_URL: &str = "https://api.minimaxi.com/anthropic";
+const DEFAULT_LLM_MODEL: &str = "MiniMax-M3.1-Flash-Preview";
+/// The variable a profile reads its key from unless it names another one.
+pub const DEFAULT_KEY_ENV: &str = "LLM_API_KEY";
+
+#[derive(Clone, PartialEq)]
 pub struct LlmConfig {
     pub api_key: Option<String>,
+    /// The environment variable `api_key` came from: what an error names when it is unset.
+    pub key_env: String,
+    /// The profile in effect, for logs and errors.
+    pub profile: String,
     pub base_url: String,
     pub model: String,
 }
 
+impl std::fmt::Debug for LlmConfig {
+    /// Spelled out by hand: a derived one would put the key into any log that prints it.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("key_env", &self.key_env)
+            .field("profile", &self.profile)
+            .field("base_url", &self.base_url)
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
 impl LlmConfig {
+    /// The deployment's own `LLM_*` variables: what a profile falls back to, and what the
+    /// first start folds into one profile.
     fn from_env() -> Self {
         Self {
-            api_key: std::env::var("LLM_API_KEY").ok(),
-            base_url: std::env::var("LLM_BASE_URL")
-                .unwrap_or_else(|_| "https://api.minimaxi.com/anthropic".into()),
-            model: std::env::var("LLM_MODEL")
-                .unwrap_or_else(|_| "MiniMax-M3.1-Flash-Preview".into()),
+            api_key: key_from(DEFAULT_KEY_ENV, &process_env),
+            key_env: DEFAULT_KEY_ENV.into(),
+            profile: DEPLOYMENT_PROFILE_NAME.into(),
+            base_url: std::env::var("LLM_BASE_URL").unwrap_or_else(|_| DEFAULT_LLM_BASE_URL.into()),
+            model: std::env::var("LLM_MODEL").unwrap_or_else(|_| DEFAULT_LLM_MODEL.into()),
         }
     }
+}
+
+// ---- LLM profiles: several retained configurations, one of them active (INV-2725) ----
+//
+// A profile is an Anthropic-compatible endpoint, the model to ask there and the *name* of
+// the environment variable holding the key. Three are defined in code; the Admin Panel can
+// add more, which live in `llm_custom_profiles`. The active one is on record in
+// `llm_active_profile`, and a profile's model can be overridden under `llm_model_for:<id>`.
+// A key is never stored: a profile names a variable, and only `LLM_API_KEY` or one named
+// after it, so no other secret can be talked into a request.
+
+pub const SETTING_ACTIVE_PROFILE: &str = "llm_active_profile";
+pub const SETTING_CUSTOM_PROFILES: &str = "llm_custom_profiles";
+pub const SETTING_MODEL_PREFIX: &str = "llm_model_for:";
+/// INV-1295's single-value keys. Only the migration reads them.
+const LEGACY_MODEL_SETTING: &str = "llm_model";
+const LEGACY_BASE_URL_SETTING: &str = "llm_base_url";
+/// Name of the profile the deployment's `LLM_*` variables add up to.
+const DEPLOYMENT_PROFILE_NAME: &str = "部署默认";
+const LEGACY_PROFILE_NAME: &str = "原自定义配置";
+/// Caps on what an admin may type into a custom profile.
+const MAX_PROFILE_NAME_CHARS: usize = 60;
+const MAX_MODEL_CHARS: usize = 200;
+
+/// A profile as defined, in code or in `llm_custom_profiles`. Serialized in the same
+/// shape the Admin Panel reads a listing in.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProfile {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// Asked unless an override is stored for this profile.
+    #[serde(default)]
+    pub model: String,
+    /// Environment variable holding the key; empty means `LLM_API_KEY`.
+    #[serde(default)]
+    pub key_env: String,
+}
+
+/// A profile with what the environment and the stored overrides make of it, as the Admin
+/// Panel lists it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProfileView {
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    /// The model asked now: the stored override, else the profile's own.
+    pub model: String,
+    pub default_model: String,
+    /// Never empty: the profile's variable, or `LLM_API_KEY`.
+    pub key_env: String,
+    pub builtin: bool,
+    pub active: bool,
+    pub key_set: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LlmProfileSet {
+    /// Empty when nothing is on record.
+    pub active_id: String,
+    pub profiles: Vec<LlmProfileView>,
+}
+
+impl LlmProfileSet {
+    pub fn active(&self) -> Option<&LlmProfileView> {
+        self.profiles.iter().find(|p| p.id == self.active_id)
+    }
+}
+
+/// The environment as profile code reads it. Tests pass a map of their own.
+pub type EnvLookup<'a> = &'a (dyn Fn(&str) -> Option<String> + 'a);
+
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// Whether a profile may read its key from this variable: `LLM_API_KEY` itself, or one
+/// named after it. Anything else — `JWT_SECRET`, `GOOGLE_CLIENT_SECRET` — is refused, so
+/// that a profile can never send another secret to an endpoint.
+fn is_allowed_key_env(name: &str) -> bool {
+    name == DEFAULT_KEY_ENV
+        || name.strip_prefix("LLM_API_KEY_").is_some_and(|suffix| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+/// The key a profile's variable holds. None when the variable is unset, empty, or not one
+/// a profile may name: no other key stands in for it.
+fn key_from(key_env: &str, env: EnvLookup<'_>) -> Option<String> {
+    if !is_allowed_key_env(key_env) {
+        return None;
+    }
+    env(key_env).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
+}
+
+/// The variable a profile reads: the one it names, or `LLM_API_KEY` when it names none.
+fn normalized_key_env(key_env: &str) -> String {
+    if key_env.trim().is_empty() {
+        DEFAULT_KEY_ENV.into()
+    } else {
+        key_env.trim().to_string()
+    }
+}
+
+/// The presets, defined here the way lumenbox defines its providers. They can be
+/// activated and given a model, not edited or deleted.
+fn builtin_profiles() -> Vec<LlmProfile> {
+    vec![
+        LlmProfile {
+            id: "minimax".into(),
+            name: "MiniMax".into(),
+            base_url: DEFAULT_LLM_BASE_URL.into(),
+            model: DEFAULT_LLM_MODEL.into(),
+            key_env: DEFAULT_KEY_ENV.into(),
+        },
+        LlmProfile {
+            id: "opencode-go".into(),
+            name: "OpenCode Go".into(),
+            base_url: "https://opencode.ai/inference/go/anthropic".into(),
+            model: "deepseek-v4.1-flash".into(),
+            key_env: "LLM_API_KEY_OPENCODE".into(),
+        },
+        LlmProfile {
+            id: "opencode".into(),
+            name: "OpenCode 按量付费".into(),
+            base_url: "https://opencode.ai/inference/anthropic".into(),
+            model: "deepseek-v4.1-flash".into(),
+            key_env: "LLM_API_KEY_OPENCODE".into(),
+        },
+    ]
+}
+
+/// A profile as it is stored and compared: trimmed, no trailing slash on its base URL,
+/// `LLM_API_KEY` spelled out.
+fn normalized_profile(mut profile: LlmProfile) -> LlmProfile {
+    profile.name = profile.name.trim().to_string();
+    profile.base_url = profile.base_url.trim().trim_end_matches('/').to_string();
+    profile.model = profile.model.trim().to_string();
+    profile.key_env = normalized_key_env(&profile.key_env);
+    profile
+}
+
+/// The admin's profiles from `llm_custom_profiles`. Entries that do not parse, or that
+/// took a preset's id, are left out rather than failing the list.
+fn custom_profiles_from(settings: &std::collections::HashMap<String, String>) -> Vec<LlmProfile> {
+    let Ok(list) = serde_json::from_str::<Vec<LlmProfile>>(
+        settings.get(SETTING_CUSTOM_PROFILES).map(String::as_str).unwrap_or("[]"),
+    ) else {
+        return Vec::new();
+    };
+    let builtin_ids: Vec<String> = builtin_profiles().into_iter().map(|p| p.id).collect();
+    list.into_iter()
+        .filter(|p| !p.id.trim().is_empty() && !builtin_ids.contains(&p.id))
+        .map(normalized_profile)
+        .collect()
+}
+
+fn model_setting_key(id: &str) -> String {
+    format!("{SETTING_MODEL_PREFIX}{id}")
+}
+
+fn profile_view(
+    profile: LlmProfile,
+    builtin: bool,
+    active_id: &str,
+    settings: &std::collections::HashMap<String, String>,
+    env: EnvLookup<'_>,
+) -> LlmProfileView {
+    let LlmProfile { id, name, base_url, model, key_env } = normalized_profile(profile);
+    let active = id == active_id;
+    let default_model = model.clone();
+    let model = settings
+        .get(&model_setting_key(&id))
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or(model);
+    LlmProfileView {
+        key_set: key_from(&key_env, env).is_some(),
+        id,
+        name,
+        base_url,
+        model,
+        default_model,
+        key_env,
+        builtin,
+        active,
+    }
+}
+
+/// Every profile resolved against the stored settings: the presets, then the admin's, each
+/// with the model it asks and whether its key is on hand. `active_id` is what is on
+/// record; it may name nothing, in which case `active()` is None and callers fall back.
+pub fn llm_profiles_from_settings(
+    settings: &std::collections::HashMap<String, String>,
+    env: EnvLookup<'_>,
+) -> LlmProfileSet {
+    let active_id = settings
+        .get(SETTING_ACTIVE_PROFILE)
+        .map(|v| v.trim().to_string())
+        .unwrap_or_default();
+    let builtin = builtin_profiles();
+    let profiles = builtin
+        .into_iter()
+        .map(|p| profile_view(p, true, &active_id, settings, env))
+        .chain(
+            custom_profiles_from(settings)
+                .into_iter()
+                .map(|p| profile_view(p, false, &active_id, settings, env)),
+        )
+        .collect();
+    LlmProfileSet { active_id, profiles }
+}
+
+/// The config the next generation uses: the active profile's endpoint, model and key. With
+/// no active profile on record — the migration has not run, or names one that is gone —
+/// it is the deployment's own `LLM_*` variables, as before there were profiles.
+pub fn config_for_profile(set: &LlmProfileSet, deployment: &LlmConfig, env: EnvLookup<'_>) -> LlmConfig {
+    match set.active() {
+        Some(p) => LlmConfig {
+            api_key: key_from(&p.key_env, env),
+            key_env: p.key_env.clone(),
+            profile: p.name.clone(),
+            base_url: p.base_url.clone(),
+            model: p.model.clone(),
+        },
+        None => deployment.clone(),
+    }
+}
+
+/// `config_for_profile` as read from the store: what the next generation uses. When the
+/// settings cannot be read, the deployment's own variables stand in, as before there were
+/// profiles.
+pub async fn resolve_effective_llm(store: &Store, deployment: &LlmConfig) -> LlmConfig {
+    match store.get_settings().await {
+        Ok(settings) => {
+            config_for_profile(&llm_profiles_from_settings(&settings, &process_env), deployment, &process_env)
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "LLM profiles unreadable; using the deployment's LLM_* variables");
+            deployment.clone()
+        }
+    }
+}
+
+// The migration of INV-1295's keys, split from writing it so its cases are plain tests.
+
+/// What the migration has decided to put on record.
+#[derive(Debug, PartialEq)]
+struct LegacyMigration {
+    active_id: String,
+    /// The full list of custom profiles to store, when it changes.
+    custom_profiles: Option<Vec<LlmProfile>>,
+    /// A preset activated whose default model is not the deployed one.
+    model_override: Option<(String, String)>,
+    /// What was activated, for the log.
+    summary: String,
+}
+
+/// Same endpoint, slash and case aside.
+fn same_endpoint(a: &str, b: &str) -> bool {
+    a.trim().trim_end_matches('/').eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+}
+
+fn non_blank(value: Option<&String>) -> Option<String> {
+    value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+}
+
+/// `customs` with `profile` in place of any entry carrying its id.
+fn with_custom(mut customs: Vec<LlmProfile>, profile: LlmProfile) -> Vec<LlmProfile> {
+    customs.retain(|p| p.id != profile.id);
+    customs.push(normalized_profile(profile));
+    customs
+}
+
+/// Folds `llm_model` / `llm_base_url` into the profile model so that whatever they made
+/// effective stays effective:
+///
+/// - overrides on record: one custom profile, 「原自定义配置」, with exactly the base URL
+///   and model that were in effect (the deployed value where there was no override), and
+///   `LLM_API_KEY`, the only key there was;
+/// - none, and the deployment's base URL is a preset's: that preset, with the deployed
+///   model stored for it where the preset would default to another;
+/// - none, and no preset matches: one custom profile, 「部署默认」, with the deployed values.
+///
+/// Runs only while no active profile is on record, so a restart finds the record and does
+/// nothing, and the admin's own profiles are carried along. The ids of the profiles it
+/// creates are fixed, and an entry already carrying one is replaced: only this migration
+/// creates them, so it can only be an earlier run that stopped before the record. The two
+/// old keys are left in place: nothing reads them any more, and a rollback to the previous
+/// image would want them.
+fn plan_legacy_migration(
+    settings: &std::collections::HashMap<String, String>,
+    deployment: &LlmConfig,
+) -> Option<LegacyMigration> {
+    if non_blank(settings.get(SETTING_ACTIVE_PROFILE)).is_some() {
+        return None;
+    }
+    let customs = custom_profiles_from(settings);
+    let legacy_model = non_blank(settings.get(LEGACY_MODEL_SETTING));
+    let legacy_base_url = non_blank(settings.get(LEGACY_BASE_URL_SETTING));
+    let deployed = LlmProfile {
+        id: String::new(),
+        name: String::new(),
+        base_url: legacy_base_url.clone().unwrap_or_else(|| deployment.base_url.clone()),
+        model: legacy_model.clone().unwrap_or_else(|| deployment.model.clone()),
+        key_env: String::new(),
+    };
+    let described = |how: &str, profile: &LlmProfile| {
+        format!("{how}「{}」：{} / {}", profile.name, profile.base_url, profile.model)
+    };
+
+    if legacy_model.is_some() || legacy_base_url.is_some() {
+        let profile = LlmProfile { id: "legacy".into(), name: LEGACY_PROFILE_NAME.into(), ..deployed };
+        return Some(LegacyMigration {
+            summary: described("旧设置并入", &profile),
+            active_id: profile.id.clone(),
+            custom_profiles: Some(with_custom(customs, profile)),
+            model_override: None,
+        });
+    }
+    if let Some(preset) = builtin_profiles()
+        .into_iter()
+        .find(|p| same_endpoint(&p.base_url, &deployment.base_url))
+    {
+        // The deployed model is what got asked so far; keep it so where the preset would
+        // default to another.
+        let model_override = (preset.model != deployment.model
+            && non_blank(settings.get(&model_setting_key(&preset.id))).is_none())
+        .then(|| (model_setting_key(&preset.id), deployment.model.clone()));
+        return Some(LegacyMigration {
+            summary: format!("启用预设「{}」：{} / {}", preset.name, preset.base_url, deployment.model),
+            active_id: preset.id,
+            custom_profiles: None,
+            model_override,
+        });
+    }
+    let profile = LlmProfile { id: "deploy-default".into(), name: DEPLOYMENT_PROFILE_NAME.into(), ..deployed };
+    Some(LegacyMigration {
+        summary: described("按部署变量新建", &profile),
+        active_id: profile.id.clone(),
+        custom_profiles: Some(with_custom(customs, profile)),
+        model_override: None,
+    })
+}
+
+/// Writes the plan, the active profile last: its record is what says the migration is done.
+async fn migrate_legacy_llm_settings(
+    store: &Store,
+    deployment: &LlmConfig,
+) -> lumen_pod_core::error::PodResult<Option<String>> {
+    let Some(plan) = plan_legacy_migration(&store.get_settings().await?, deployment) else {
+        return Ok(None);
+    };
+    if let Some(customs) = &plan.custom_profiles {
+        let json = serde_json::to_string(customs)?;
+        store.set_setting(SETTING_CUSTOM_PROFILES, &json).await?;
+    }
+    if let Some((key, model)) = &plan.model_override {
+        store.set_setting(key, model).await?;
+    }
+    store.set_setting(SETTING_ACTIVE_PROFILE, &plan.active_id).await?;
+    Ok(Some(plan.summary))
 }
 
 /// Parse an Anthropic Messages API JSON payload and extract the text response.
@@ -569,7 +979,12 @@ async fn call_llm_anthropic_with_tokens(
 ) -> Result<String, String> {
     let api_key = match &config.api_key {
         Some(k) => k,
-        None => return Err("AI not configured. Set LLM_API_KEY to enable.".into()),
+        None => {
+            return Err(format!(
+                "LLM key 未设置：配置「{}」从环境变量 {} 读取 key，请设置该变量后重启服务",
+                config.profile, config.key_env
+            ))
+        }
     };
 
     let client = reqwest::Client::builder()
@@ -1488,85 +1903,6 @@ async fn revoke_admin_token(
     }
 }
 
-// ---- Admin: Runtime Settings ----
-
-/// Keys an admin may edit at runtime; values override the env defaults.
-/// API keys stay env-only on purpose (secret, and provider-dependent).
-const EDITABLE_SETTINGS: &[&str] = &["llm_model", "llm_base_url"];
-
-async fn admin_settings_payload(state: &AppState) -> serde_json::Value {
-    let overrides = state.store.get_settings().await.unwrap_or_default();
-    let mut map = serde_json::Map::new();
-    for key in EDITABLE_SETTINGS {
-        let env_default = match *key {
-            "llm_model" => state.llm.model.clone(),
-            "llm_base_url" => state.llm.base_url.clone(),
-            _ => String::new(),
-        };
-        let overridden = overrides
-            .get(*key)
-            .is_some_and(|v| !v.trim().is_empty());
-        let value = if overridden {
-            overrides[*key].trim().to_string()
-        } else {
-            env_default.clone()
-        };
-        map.insert(
-            (*key).to_string(),
-            serde_json::json!({
-                "value": value,
-                "overridden": overridden,
-                "default": env_default,
-            }),
-        );
-    }
-    serde_json::json!({ "settings": map })
-}
-
-async fn get_admin_settings(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-) -> impl IntoResponse {
-    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
-        return e;
-    }
-    (StatusCode::OK, Json(admin_settings_payload(&state).await)).into_response()
-}
-
-#[derive(Deserialize)]
-struct UpdateSettingsRequest {
-    /// key → new value; an empty string resets the key to its env default.
-    settings: std::collections::HashMap<String, String>,
-}
-
-async fn update_admin_settings(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    Json(req): Json<UpdateSettingsRequest>,
-) -> impl IntoResponse {
-    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
-        return e;
-    }
-    for (key, value) in &req.settings {
-        if !EDITABLE_SETTINGS.contains(&key.as_str()) {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({"error": format!("unknown setting: {key}")})),
-            )
-                .into_response();
-        }
-        let result = if value.trim().is_empty() {
-            state.store.delete_setting(key).await
-        } else {
-            state.store.set_setting(key, value.trim()).await
-        };
-        if let Err(e) = result {
-            return err_500(e);
-        }
-    }
-    (StatusCode::OK, Json(admin_settings_payload(&state).await)).into_response()
-}
-
 // ---- Admin: LLM model catalogue ----
 
 /// One chat model an OpenCode gateway offers, as the Admin Panel lists it.
@@ -1662,22 +1998,358 @@ fn opencode_chat_models(list: &serde_json::Value) -> Vec<LlmModelInfo> {
     models
 }
 
-/// `GET /api/admin/llm/models` — the chat models the configured OpenCode gateway offers,
-/// for the Admin Panel's model picker. Enumerates the *saved* base URL: a draft the admin
-/// has not saved yet is not in effect, so it is not the one asked.
-async fn list_admin_llm_models(
+// ---- Admin: LLM profiles ----
+//
+// Every endpoint answers with the profile list, so the Admin Panel renders what a write
+// left behind. All of them are admin-only.
+
+fn err_no_profile(id: &str) -> axum::response::Response {
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({"error": format!("没有这组 LLM 配置：{id}")})),
+    )
+        .into_response()
+}
+
+fn key_env_refusal(name: &str) -> String {
+    format!("key 的环境变量名只能是 {DEFAULT_KEY_ENV} 或以 LLM_API_KEY_ 开头，收到：{}", name.trim())
+}
+
+/// What a custom profile must satisfy to be stored.
+fn validate_profile(profile: &LlmProfile) -> Result<(), String> {
+    if profile.name.trim().is_empty() {
+        return Err("名称不能为空".into());
+    }
+    if profile.name.trim().chars().count() > MAX_PROFILE_NAME_CHARS {
+        return Err(format!("名称最多 {MAX_PROFILE_NAME_CHARS} 个字符"));
+    }
+    validate_base_url(&profile.base_url)?;
+    if profile.model.trim().is_empty() {
+        return Err("模型不能为空".into());
+    }
+    if profile.model.trim().chars().count() > MAX_MODEL_CHARS {
+        return Err(format!("模型名最多 {MAX_MODEL_CHARS} 个字符"));
+    }
+    if !is_allowed_key_env(&normalized_key_env(&profile.key_env)) {
+        return Err(key_env_refusal(&profile.key_env));
+    }
+    Ok(())
+}
+
+/// `http(s)://host[:port][/path]` and nothing else. pod appends `/v1/messages`, so a query
+/// or fragment has no place; and the URL is stored and shown, so it carries no account: a
+/// key belongs in an environment variable.
+fn validate_base_url(url: &str) -> Result<(), String> {
+    let shape = "Base URL 需形如 https://主机[:端口]/路径，pod 会在后面接 /v1/messages";
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|_| shape.to_string())?;
+    if !matches!((parsed.scheme(), parsed.host_str()), ("http" | "https", Some(_))) {
+        return Err(shape.to_string());
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("Base URL 不能带账号或 key：key 只放在环境变量里".into());
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() || url.trim().chars().any(char::is_whitespace) {
+        return Err(shape.to_string());
+    }
+    Ok(())
+}
+
+/// An id for a new custom profile, unlike any already on record.
+fn new_profile_id(taken: &[String]) -> String {
+    let digest = auth::sha256_hex(&format!("{}\n{}", std::process::id(), epoch_ms()));
+    let base = &digest[..8];
+    (0..)
+        .map(|n| if n == 0 { format!("custom-{base}") } else { format!("custom-{base}{n}") })
+        .find(|id| !taken.contains(id))
+        .unwrap_or_else(|| base.to_string())
+}
+
+async fn stored_settings(state: &AppState) -> Result<std::collections::HashMap<String, String>, axum::response::Response> {
+    state.store.get_settings().await.map_err(err_500)
+}
+
+/// The profiles as on record right now; a read failure answers 500.
+async fn current_llm_profiles(state: &AppState) -> Result<LlmProfileSet, axum::response::Response> {
+    let settings = stored_settings(state).await?;
+    Ok(llm_profiles_from_settings(&settings, &process_env))
+}
+
+async fn save_custom_profiles(store: &Store, customs: &[LlmProfile]) -> Result<(), axum::response::Response> {
+    let json = serde_json::to_string(customs).unwrap_or_else(|_| "[]".into());
+    store.set_setting(SETTING_CUSTOM_PROFILES, &json).await.map_err(err_500)
+}
+
+/// The profile list as every profile endpoint answers, so each write returns what the
+/// Admin Panel renders next. `effective` is what the next generation will use: the active
+/// profile, or the deployment's own variables while none is on record.
+async fn llm_profiles_payload(state: &AppState) -> axum::response::Response {
+    let set = match current_llm_profiles(state).await {
+        Ok(set) => set,
+        Err(response) => return response,
+    };
+    let effective = config_for_profile(&set, &state.llm, &process_env);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "activeProfileId": set.active_id,
+            "profiles": set.profiles,
+            "effective": {
+                "profile": effective.profile,
+                "baseUrl": effective.base_url,
+                "model": effective.model,
+                "keyEnv": effective.key_env,
+                "keySet": effective.api_key.is_some(),
+            },
+        })),
+    )
+        .into_response()
+}
+
+async fn list_llm_profiles(State(state): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    llm_profiles_payload(&state).await
+}
+
+async fn activate_llm_profile(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
 ) -> impl IntoResponse {
     if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
         return e;
     }
-    let llm = state.effective_llm().await;
-    let Some((root, plan)) = opencode_gateway(&llm.base_url) else {
+    let set = match current_llm_profiles(&state).await {
+        Ok(set) => set,
+        Err(response) => return response,
+    };
+    let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
+        return err_no_profile(&id);
+    };
+    if let Err(e) = state.store.set_setting(SETTING_ACTIVE_PROFILE, &id).await {
+        return err_500(e);
+    }
+    tracing::info!(profile = %profile.name, id = %id, "LLM profile activated");
+    llm_profiles_payload(&state).await
+}
+
+#[derive(Deserialize)]
+struct ProfileModelRequest {
+    /// Empty to ask the profile's own model again.
+    #[serde(default)]
+    model: String,
+}
+
+async fn set_llm_profile_model(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProfileModelRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let model = req.model.trim().to_string();
+    if model.chars().count() > MAX_MODEL_CHARS {
+        return err_400(format!("模型名最多 {MAX_MODEL_CHARS} 个字符"));
+    }
+    let set = match current_llm_profiles(&state).await {
+        Ok(set) => set,
+        Err(response) => return response,
+    };
+    if set.profiles.iter().all(|p| p.id != id) {
+        return err_no_profile(&id);
+    }
+    // An empty model is how the panel asks for the profile's own again.
+    let result = if model.is_empty() {
+        state.store.delete_setting(&model_setting_key(&id)).await
+    } else {
+        state.store.set_setting(&model_setting_key(&id), &model).await
+    };
+    if let Err(e) = result {
+        return err_500(e);
+    }
+    tracing::info!(profile = %id, model = %model, "LLM profile model set");
+    llm_profiles_payload(&state).await
+}
+
+/// The fields of a custom profile an admin sends; on an edit, one left out keeps its value.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileInput {
+    name: Option<String>,
+    base_url: Option<String>,
+    model: Option<String>,
+    key_env: Option<String>,
+}
+
+impl ProfileInput {
+    fn overlay(&self, current: LlmProfile) -> LlmProfile {
+        LlmProfile {
+            name: self.name.clone().unwrap_or(current.name),
+            base_url: self.base_url.clone().unwrap_or(current.base_url),
+            model: self.model.clone().unwrap_or(current.model),
+            key_env: self.key_env.clone().unwrap_or(current.key_env),
+            ..current
+        }
+    }
+}
+
+async fn create_llm_profile(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<ProfileInput>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let profile = normalized_profile(req.overlay(LlmProfile::default()));
+    if let Err(msg) = validate_profile(&profile) {
+        return err_400(msg);
+    }
+    let settings = match stored_settings(&state).await {
+        Ok(s) => s,
+        Err(response) => return response,
+    };
+    let mut customs = custom_profiles_from(&settings);
+    let taken: Vec<String> = builtin_profiles()
+        .iter()
+        .chain(customs.iter())
+        .map(|p| p.id.clone())
+        .collect();
+    let id = new_profile_id(&taken);
+    customs.push(LlmProfile { id, ..profile });
+    if let Err(response) = save_custom_profiles(&state.store, &customs).await {
+        return response;
+    }
+    tracing::info!(profile = %customs.last().map(|p| p.name.as_str()).unwrap_or_default(), "LLM profile created");
+    llm_profiles_payload(&state).await
+}
+
+async fn update_llm_profile(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProfileInput>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let settings = match stored_settings(&state).await {
+        Ok(s) => s,
+        Err(response) => return response,
+    };
+    let mut customs = custom_profiles_from(&settings);
+    let Some(position) = customs.iter().position(|p| p.id == id) else {
+        return if builtin_profiles().iter().any(|p| p.id == id) {
+            err_400("内置配置不能改名称、Base URL 和 key；可以改它的模型，或新建一组")
+        } else {
+            err_no_profile(&id)
+        };
+    };
+    let profile = normalized_profile(req.overlay(customs[position].clone()));
+    if let Err(msg) = validate_profile(&profile) {
+        return err_400(msg);
+    }
+    customs[position] = profile;
+    if let Err(response) = save_custom_profiles(&state.store, &customs).await {
+        return response;
+    }
+    // A model typed here is the profile's own now; an older override must not hide it.
+    if req.model.is_some() {
+        if let Err(e) = state.store.delete_setting(&model_setting_key(&id)).await {
+            return err_500(e);
+        }
+    }
+    tracing::info!(profile = %customs[position].name, id = %id, "LLM profile updated");
+    llm_profiles_payload(&state).await
+}
+
+async fn delete_llm_profile(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    if builtin_profiles().iter().any(|p| p.id == id) {
+        return err_400("内置配置不能删除；换一组启用即可");
+    }
+    let settings = match stored_settings(&state).await {
+        Ok(s) => s,
+        Err(response) => return response,
+    };
+    if llm_profiles_from_settings(&settings, &process_env).active_id == id {
+        return err_400("正在启用的配置不能删除：先启用另一组");
+    }
+    let mut customs = custom_profiles_from(&settings);
+    let Some(position) = customs.iter().position(|p| p.id == id) else {
+        return err_no_profile(&id);
+    };
+    customs.remove(position);
+    if let Err(response) = save_custom_profiles(&state.store, &customs).await {
+        return response;
+    }
+    if let Err(e) = state.store.delete_setting(&model_setting_key(&id)).await {
+        return err_500(e);
+    }
+    tracing::info!(profile = %id, "LLM profile deleted");
+    llm_profiles_payload(&state).await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmModelQuery {
+    profile_id: Option<String>,
+    base_url: Option<String>,
+    key_env: Option<String>,
+}
+
+/// `GET /api/admin/llm/models?profileId=…` — the chat models a profile's OpenCode gateway
+/// offers, for the Admin Panel's model picker. The profile need not be active. One that is
+/// not on record yet can be asked by `baseUrl` (+ `keyEnv`), so the picker works on a
+/// draft; with neither, the active profile is asked.
+async fn list_admin_llm_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Query(query): Query<LlmModelQuery>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let settings = match stored_settings(&state).await {
+        Ok(s) => s,
+        Err(response) => return response,
+    };
+    // Whose endpoint is asked, the Base URL to ask, and the key to send there.
+    let (subject, base_url, key) = if let Some(id) = non_blank(query.profile_id.as_ref()) {
+        let set = llm_profiles_from_settings(&settings, &process_env);
+        let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
+            return err_no_profile(&id);
+        };
+        (
+            format!("「{}」的 Base URL", profile.name),
+            profile.base_url.clone(),
+            key_from(&profile.key_env, &process_env),
+        )
+    } else if let Some(base_url) = non_blank(query.base_url.as_ref()) {
+        let key_env = normalized_key_env(&query.key_env.unwrap_or_default());
+        if !is_allowed_key_env(&key_env) {
+            return err_400(key_env_refusal(&key_env));
+        }
+        ("这个 Base URL".to_string(), base_url, key_from(&key_env, &process_env))
+    } else {
+        let set = llm_profiles_from_settings(&settings, &process_env);
+        let config = config_for_profile(&set, &state.llm, &process_env);
+        (format!("「{}」的 Base URL", config.profile), config.base_url, config.api_key)
+    };
+    let Some((root, plan)) = opencode_gateway(&base_url) else {
         return (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({
-                "error": "当前 LLM Base URL 不是 OpenCode 网关，无法枚举模型；请直接填写模型名",
+                "error": format!("{subject} 不是 OpenCode 网关，无法枚举模型；请直接填写模型名"),
             })),
         )
             .into_response();
@@ -1694,7 +2366,7 @@ async fn list_admin_llm_models(
     let mut request = client
         .get(format!("{root}/v1/models"))
         .header("user-agent", client_user_agent());
-    if let Some(key) = llm.api_key.as_deref().filter(|k| !k.is_empty()) {
+    if let Some(key) = key.as_deref().filter(|k| !k.is_empty()) {
         request = request.bearer_auth(key);
     }
     let response = match request.send().await {
@@ -1712,16 +2384,14 @@ async fn list_admin_llm_models(
     };
     // pod posts to `<base_url>/v1/messages`; without the `/anthropic` suffix that is not
     // the Messages endpoint, whatever the model list says.
-    let base_url_complete = llm
-        .base_url
-        .trim()
-        .trim_end_matches('/')
-        .ends_with("/anthropic");
+    let base_url_complete = base_url.trim().trim_end_matches('/').ends_with("/anthropic");
     (
         StatusCode::OK,
         Json(serde_json::json!({
             "gateway": root,
             "plan": plan,
+            // What the list was enumerated for, so a draft can tell it has moved on.
+            "baseUrl": base_url,
             "baseUrlComplete": base_url_complete,
             "models": opencode_chat_models(&list),
         })),
@@ -4128,6 +4798,10 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
+fn err_400(msg: impl std::fmt::Display) -> axum::response::Response {
+    (StatusCode::BAD_REQUEST, Json(serde_json::json!({"error": msg.to_string()}))).into_response()
+}
+
 fn err_403(msg: &str) -> axum::response::Response {
     (
         StatusCode::FORBIDDEN,
@@ -4809,6 +5483,436 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         assert_eq!(empty, "OpenCode 网关返回 401 Unauthorized：");
     }
 
+    // ---- LLM profiles ----
+
+    /// The environment a test wants, instead of the process's own.
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let vars: std::collections::HashMap<String, String> =
+            pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        move |name| vars.get(name).cloned()
+    }
+
+    fn settings_of(pairs: &[(&str, &str)]) -> std::collections::HashMap<String, String> {
+        pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    fn deployment() -> LlmConfig {
+        LlmConfig {
+            api_key: Some("deploy-key".into()),
+            key_env: DEFAULT_KEY_ENV.into(),
+            profile: DEPLOYMENT_PROFILE_NAME.into(),
+            base_url: DEFAULT_LLM_BASE_URL.into(),
+            model: DEFAULT_LLM_MODEL.into(),
+        }
+    }
+
+    fn effective(
+        settings: &std::collections::HashMap<String, String>,
+        env: &impl Fn(&str) -> Option<String>,
+    ) -> LlmConfig {
+        config_for_profile(&llm_profiles_from_settings(settings, env), &deployment(), env)
+    }
+
+    /// `migrate_legacy_llm_settings` without the database, to see what a plan leaves behind.
+    fn apply_migration(
+        settings: &mut std::collections::HashMap<String, String>,
+        plan: &LegacyMigration,
+    ) {
+        if let Some(customs) = &plan.custom_profiles {
+            settings.insert(SETTING_CUSTOM_PROFILES.into(), serde_json::to_string(customs).unwrap());
+        }
+        if let Some((key, model)) = &plan.model_override {
+            settings.insert(key.clone(), model.clone());
+        }
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), plan.active_id.clone());
+    }
+
+    #[test]
+    fn test_builtin_profiles_are_the_presets() {
+        let profiles = builtin_profiles();
+        let of = |id: &str| profiles.iter().find(|p| p.id == id).cloned().unwrap();
+        assert_eq!(profiles.len(), 3);
+        let minimax = of("minimax");
+        assert_eq!(minimax.base_url, DEFAULT_LLM_BASE_URL);
+        assert_eq!(minimax.model, DEFAULT_LLM_MODEL);
+        assert_eq!(minimax.key_env, "LLM_API_KEY");
+        let go = of("opencode-go");
+        assert_eq!(go.base_url, "https://opencode.ai/inference/go/anthropic");
+        assert_eq!(go.model, "deepseek-v4.1-flash");
+        assert_eq!(go.key_env, "LLM_API_KEY_OPENCODE");
+        let payg = of("opencode");
+        assert_eq!(payg.base_url, "https://opencode.ai/inference/anthropic");
+        assert_eq!(payg.key_env, "LLM_API_KEY_OPENCODE");
+        // Both OpenCode presets are gateways the picker can enumerate.
+        assert_eq!(opencode_gateway(&go.base_url).map(|(_, plan)| plan), Some("go"));
+        assert_eq!(
+            opencode_gateway(&payg.base_url).map(|(_, plan)| plan),
+            Some("pay-as-you-go")
+        );
+        assert_eq!(opencode_gateway(&minimax.base_url), None);
+    }
+
+    #[test]
+    fn test_custom_profiles_come_from_settings_and_bad_entries_are_skipped() {
+        let stored = r#"[
+            {"id":"custom-1","name":" DeepSeek ","baseUrl":"https://api.deepseek.com/anthropic/ ","model":"deepseek-chat","keyEnv":"LLM_API_KEY_DEEPSEEK"},
+            {"id":"custom-2","name":"Bare","baseUrl":"https://example.invalid/anthropic"},
+            {"id":"minimax","name":"Took a preset's id","baseUrl":"https://evil.invalid/anthropic"},
+            {"id":"  ","name":"No id","baseUrl":"https://evil.invalid/anthropic"}
+        ]"#;
+        let settings = settings_of(&[(SETTING_CUSTOM_PROFILES, stored)]);
+        let customs = custom_profiles_from(&settings);
+        assert_eq!(customs.len(), 2, "{customs:?}");
+
+        // Stored trimmed, and `LLM_API_KEY` spelled out where none was named.
+        assert_eq!(customs[0].name, "DeepSeek");
+        assert_eq!(customs[0].base_url, "https://api.deepseek.com/anthropic");
+        assert_eq!(customs[0].key_env, "LLM_API_KEY_DEEPSEEK");
+        assert_eq!(customs[1].key_env, DEFAULT_KEY_ENV);
+        assert_eq!(customs[1].model, "");
+
+        // A list that does not parse is no list, and nothing on record is no list either.
+        assert!(custom_profiles_from(&settings_of(&[(SETTING_CUSTOM_PROFILES, "{oops")])).is_empty());
+        assert!(custom_profiles_from(&settings_of(&[])).is_empty());
+
+        // What is stored round-trips through the same shape.
+        let json = serde_json::to_string(&customs).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<LlmProfile>>(&json).unwrap(),
+            customs
+        );
+        assert!(json.contains(r#""keyEnv":"LLM_API_KEY_DEEPSEEK""#));
+    }
+
+    #[test]
+    fn test_active_profile_decides_the_effective_config() {
+        let env = env_of(&[("LLM_API_KEY", "minimax-key"), ("LLM_API_KEY_OPENCODE", "opencode-key")]);
+        let mut settings = settings_of(&[(SETTING_ACTIVE_PROFILE, "opencode-go")]);
+
+        let go = effective(&settings, &env);
+        assert_eq!(go.profile, "OpenCode Go");
+        assert_eq!(go.base_url, "https://opencode.ai/inference/go/anthropic");
+        assert_eq!(go.model, "deepseek-v4.1-flash");
+        assert_eq!(go.key_env, "LLM_API_KEY_OPENCODE");
+        assert_eq!(go.api_key.as_deref(), Some("opencode-key"));
+
+        // Switching is one setting, and each profile brings its own key.
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), "minimax".into());
+        let minimax = effective(&settings, &env);
+        assert_eq!(minimax.profile, "MiniMax");
+        assert_eq!(minimax.base_url, DEFAULT_LLM_BASE_URL);
+        assert_eq!(minimax.model, DEFAULT_LLM_MODEL);
+        assert_eq!(minimax.api_key.as_deref(), Some("minimax-key"));
+
+        // A model stored for a profile wins over its own.
+        settings.insert(model_setting_key("opencode-go"), "glm-5".into());
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), "opencode-go".into());
+        assert_eq!(effective(&settings, &env).model, "glm-5");
+        // …only for that one.
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), "opencode".into());
+        assert_eq!(effective(&settings, &env).model, "deepseek-v4.1-flash");
+
+        // A profile whose variable is unset has no key: not another profile's, not the
+        // deployment's.
+        let unset = r#"[{"id":"custom-1","name":"No key","baseUrl":"https://example.invalid/anthropic","model":"m","keyEnv":"LLM_API_KEY_ABSENT"}]"#;
+        settings.insert(SETTING_CUSTOM_PROFILES.into(), unset.into());
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), "custom-1".into());
+        let none = effective(&settings, &env);
+        assert_eq!(none.profile, "No key");
+        assert_eq!(none.api_key, None);
+
+        // Nothing on record, or a profile that is gone: the deployment's own variables.
+        settings.remove(SETTING_ACTIVE_PROFILE);
+        assert_eq!(effective(&settings, &env), deployment());
+        settings.insert(SETTING_ACTIVE_PROFILE.into(), "deleted-one".into());
+        assert_eq!(effective(&settings, &env), deployment());
+
+        // INV-1295's keys no longer have a say.
+        settings.remove(SETTING_ACTIVE_PROFILE);
+        settings.insert("llm_model".into(), "old-model".into());
+        settings.insert("llm_base_url".into(), "https://old.invalid/anthropic".into());
+        assert_eq!(effective(&settings, &env), deployment());
+    }
+
+    #[test]
+    fn test_profile_list_marks_active_key_and_model() {
+        let env = env_of(&[("LLM_API_KEY", " "), ("LLM_API_KEY_OPENCODE", "opencode-key")]);
+        let custom = r#"[{"id":"custom-1","name":"Mine","baseUrl":"https://example.invalid/anthropic/","model":"m"}]"#;
+        let settings = settings_of(&[
+            (SETTING_ACTIVE_PROFILE, "custom-1"),
+            (SETTING_CUSTOM_PROFILES, custom),
+            (&model_setting_key("minimax"), "MiniMax-M3.1-Flash"),
+        ]);
+        let set = llm_profiles_from_settings(&settings, &env);
+        assert_eq!(set.active_id, "custom-1");
+        let ids: Vec<&str> = set.profiles.iter().map(|p| p.id.as_str()).collect();
+        assert_eq!(ids, ["minimax", "opencode-go", "opencode", "custom-1"]);
+        let view = |id: &str| set.profiles.iter().find(|p| p.id == id).unwrap();
+        // An empty variable is no key, and the key is never in the listing.
+        assert!(!view("minimax").key_set);
+        assert!(view("opencode-go").key_set);
+        assert!(!view("custom-1").key_set);
+        assert_eq!(view("custom-1").key_env, DEFAULT_KEY_ENV);
+        assert!(view("custom-1").active && !view("custom-1").builtin);
+        assert!(view("opencode-go").builtin && !view("opencode-go").active);
+        assert_eq!(view("custom-1").base_url, "https://example.invalid/anthropic");
+        assert_eq!(view("minimax").model, "MiniMax-M3.1-Flash");
+        assert_eq!(view("minimax").default_model, DEFAULT_LLM_MODEL);
+        assert_eq!(view("opencode-go").model, view("opencode-go").default_model);
+
+        // The shape the Admin Panel reads.
+        let json = serde_json::to_value(view("custom-1")).unwrap();
+        for key in ["id", "name", "baseUrl", "model", "defaultModel", "keyEnv", "builtin", "active", "keySet"] {
+            assert!(json.get(key).is_some(), "{key} missing from {json}");
+        }
+        assert!(json.get("api_key").is_none());
+    }
+
+    #[test]
+    fn test_key_env_allowlist() {
+        for allowed in [
+            "LLM_API_KEY",
+            "LLM_API_KEY_OPENCODE",
+            "LLM_API_KEY_Go2",
+            "LLM_API_KEY__A",
+            "LLM_API_KEY_open",
+        ] {
+            assert!(is_allowed_key_env(allowed), "{allowed}");
+        }
+        for refused in [
+            "",
+            "LLM_API_KEY_",
+            "JWT_SECRET",
+            "GOOGLE_CLIENT_SECRET",
+            "DATABASE_URL",
+            "LLM_APIKEY",
+            "llm_api_key_open",
+            "LLM_API_KEY_A-B",
+            "LLM_API_KEY_OPENCODE ",
+        ] {
+            assert!(!is_allowed_key_env(refused), "{refused}");
+        }
+
+        let env = env_of(&[
+            ("JWT_SECRET", "jwt-value"),
+            ("LLM_API_KEY", "minimax-key"),
+            ("LLM_API_KEY_BLANK", "  "),
+            ("LLM_API_KEY_PADDED", " padded "),
+        ]);
+        // A refused name reads nothing, even when the variable is there and a proper one is too.
+        assert_eq!(key_from("JWT_SECRET", &env), None);
+        assert_eq!(key_from("LLM_API_KEY_ABSENT", &env), None);
+        assert_eq!(key_from("", &env), None);
+        // An empty value is no key.
+        assert_eq!(key_from("LLM_API_KEY_BLANK", &env), None);
+        assert_eq!(key_from("LLM_API_KEY_PADDED", &env).as_deref(), Some("padded"));
+        assert_eq!(key_from("LLM_API_KEY", &env).as_deref(), Some("minimax-key"));
+        assert_eq!(normalized_key_env("  "), DEFAULT_KEY_ENV);
+        assert_eq!(normalized_key_env(" LLM_API_KEY_X "), "LLM_API_KEY_X");
+    }
+
+    #[test]
+    fn test_custom_profile_validation() {
+        let profile = |name: &str, base_url: &str, model: &str, key_env: &str| {
+            normalized_profile(LlmProfile {
+                id: "custom-1".into(),
+                name: name.into(),
+                base_url: base_url.into(),
+                model: model.into(),
+                key_env: key_env.into(),
+            })
+        };
+        let ok = profile(" Mine ", " https://example.invalid/anthropic/ ", " m ", "");
+        assert_eq!(validate_profile(&ok), Ok(()));
+        assert_eq!(ok.key_env, DEFAULT_KEY_ENV);
+        assert_eq!(ok.base_url, "https://example.invalid/anthropic");
+        assert_eq!(
+            validate_profile(&profile("M", "http://127.0.0.1:5488/inference/go/anthropic", "m", "LLM_API_KEY_X")),
+            Ok(())
+        );
+
+        // A key may only be read from the LLM key variables.
+        let refused = validate_profile(&profile("M", "https://example.invalid/anthropic", "m", "JWT_SECRET")).unwrap_err();
+        assert_eq!(refused, "key 的环境变量名只能是 LLM_API_KEY 或以 LLM_API_KEY_ 开头，收到：JWT_SECRET");
+        assert_eq!(validate_profile(&profile("", "https://example.invalid", "m", "")).unwrap_err(), "名称不能为空");
+        assert_eq!(validate_profile(&profile("M", "https://example.invalid", "  ", "")).unwrap_err(), "模型不能为空");
+        assert!(validate_profile(&profile(&"名".repeat(MAX_PROFILE_NAME_CHARS + 1), "https://example.invalid", "m", "")).is_err());
+        assert!(validate_profile(&profile("M", "https://example.invalid", &"m".repeat(MAX_MODEL_CHARS + 1), "")).is_err());
+
+        for bad_url in [
+            "",
+            "example.invalid/anthropic",
+            "ftp://example.invalid/anthropic",
+            "https://user:secret@example.invalid/anthropic",
+            "https://example.invalid/anthropic?x=1",
+            "https://example.invalid/anthropic#frag",
+            "https://example.invalid/an thropic",
+        ] {
+            assert!(validate_base_url(bad_url).is_err(), "{bad_url}");
+        }
+        assert_eq!(
+            validate_base_url("https://user:secret@example.invalid/anthropic").unwrap_err(),
+            "Base URL 不能带账号或 key：key 只放在环境变量里"
+        );
+    }
+
+    #[test]
+    fn test_new_profile_id_avoids_ids_on_record() {
+        let taken: Vec<String> = builtin_profiles().iter().map(|p| p.id.clone()).collect();
+        let first = new_profile_id(&taken);
+        assert!(first.starts_with("custom-") && first.len() == "custom-".len() + 8, "{first}");
+        assert!(!taken.contains(&first));
+        // The same millisecond, and the first id already taken: the next one is different.
+        let mut again = taken.clone();
+        again.push(first.clone());
+        let second = new_profile_id(&again);
+        assert_ne!(second, first);
+    }
+
+    #[tokio::test]
+    async fn test_missing_key_is_named_in_the_error() {
+        let config = LlmConfig {
+            api_key: None,
+            key_env: "LLM_API_KEY_OPENCODE".into(),
+            profile: "OpenCode Go".into(),
+            base_url: "http://127.0.0.1:1".into(),
+            model: "m".into(),
+        };
+        let err = call_llm_anthropic_with_tokens(&config, "system", &[], 8, "session")
+            .await
+            .unwrap_err();
+        assert!(err.contains("OpenCode Go") && err.contains("LLM_API_KEY_OPENCODE"), "{err}");
+    }
+
+    #[test]
+    fn test_legacy_migration_folds_overrides_into_one_active_profile() {
+        let env = env_of(&[("LLM_API_KEY", "minimax-key")]);
+        let deployment = deployment();
+
+        // Production on 2026-12-04: one model override on top of the MiniMax defaults.
+        let mut settings = settings_of(&[("llm_model", "MiniMax-M3.1-Flash")]);
+        let plan = plan_legacy_migration(&settings, &deployment).expect("migrates once");
+        assert_eq!(plan.active_id, "legacy");
+        assert_eq!(plan.model_override, None);
+        apply_migration(&mut settings, &plan);
+        let after = effective(&settings, &env);
+        assert_eq!(after.profile, LEGACY_PROFILE_NAME);
+        assert_eq!(after.base_url, DEFAULT_LLM_BASE_URL);
+        assert_eq!(after.model, "MiniMax-M3.1-Flash");
+        assert_eq!(after.key_env, "LLM_API_KEY");
+        assert_eq!(after.api_key.as_deref(), Some("minimax-key"));
+        // The old keys are left in place, and a second start finds the record.
+        assert_eq!(settings.get("llm_model").map(String::as_str), Some("MiniMax-M3.1-Flash"));
+        assert_eq!(plan_legacy_migration(&settings, &deployment), None);
+
+        // Both overridden: the profile is exactly that endpoint and model.
+        let both = settings_of(&[
+            ("llm_base_url", "https://api.deepseek.com/anthropic"),
+            ("llm_model", "deepseek-chat"),
+        ]);
+        let plan = plan_legacy_migration(&both, &deployment).unwrap();
+        let customs = plan.custom_profiles.unwrap();
+        assert_eq!(customs, [normalized_profile(LlmProfile {
+            id: "legacy".into(),
+            name: LEGACY_PROFILE_NAME.into(),
+            base_url: "https://api.deepseek.com/anthropic".into(),
+            model: "deepseek-chat".into(),
+            key_env: String::new(),
+        })]);
+        assert!(plan.summary.contains("原自定义配置") && plan.summary.contains("deepseek-chat"));
+
+        // A blank override was no override.
+        let blank = settings_of(&[("llm_model", "  "), ("llm_base_url", "")]);
+        assert_eq!(plan_legacy_migration(&blank, &deployment).unwrap().active_id, "minimax");
+    }
+
+    #[test]
+    fn test_legacy_migration_without_overrides_activates_the_matching_preset() {
+        let go = LlmConfig { base_url: "https://opencode.ai/inference/go/anthropic/".into(), ..deployment() };
+
+        // The deployed model is the preset's: nothing else to store.
+        let same = LlmConfig { model: "deepseek-v4.1-flash".into(), ..go.clone() };
+        let plan = plan_legacy_migration(&settings_of(&[]), &same).unwrap();
+        assert_eq!(plan.active_id, "opencode-go");
+        assert_eq!((plan.custom_profiles, plan.model_override), (None, None));
+
+        // The deployed model is another one: it stays the one asked.
+        let plan = plan_legacy_migration(&settings_of(&[]), &LlmConfig { model: "glm-5".into(), ..go.clone() }).unwrap();
+        assert_eq!(
+            plan.model_override,
+            Some((model_setting_key("opencode-go"), "glm-5".into()))
+        );
+        let env = env_of(&[("LLM_API_KEY_OPENCODE", "opencode-key")]);
+        let mut settings = settings_of(&[]);
+        apply_migration(&mut settings, &plan);
+        let after = effective(&settings, &env);
+        assert_eq!((after.profile.as_str(), after.model.as_str()), ("OpenCode Go", "glm-5"));
+
+        // An override the admin already stored for the preset is not written over.
+        let kept = settings_of(&[(&model_setting_key("opencode-go"), "kimi-k2")]);
+        let plan = plan_legacy_migration(&kept, &go).unwrap();
+        assert_eq!(plan.model_override, None);
+
+        // No preset serves the deployed endpoint: one profile is made from the variables.
+        let elsewhere = LlmConfig {
+            base_url: "https://api.deepseek.com/anthropic".into(),
+            model: "deepseek-chat".into(),
+            ..deployment()
+        };
+        let plan = plan_legacy_migration(&settings_of(&[]), &elsewhere).unwrap();
+        assert_eq!(plan.active_id, "deploy-default");
+        assert_eq!(
+            plan.custom_profiles.as_deref(),
+            Some([normalized_profile(LlmProfile {
+                id: "deploy-default".into(),
+                name: DEPLOYMENT_PROFILE_NAME.into(),
+                base_url: "https://api.deepseek.com/anthropic".into(),
+                model: "deepseek-chat".into(),
+                key_env: String::new(),
+            })].as_slice())
+        );
+        let mut settings = settings_of(&[]);
+        apply_migration(&mut settings, &plan);
+        let env = env_of(&[("LLM_API_KEY", "deploy-key")]);
+        assert_eq!(effective(&settings, &env), elsewhere);
+    }
+
+    #[test]
+    fn test_legacy_migration_keeps_the_admins_profiles_and_resumes() {
+        let deployment = deployment();
+        let mine = r#"[{"id":"custom-9f1a2b3c","name":"Mine","baseUrl":"https://example.invalid/anthropic","model":"m","keyEnv":"LLM_API_KEY_MINE"}]"#;
+
+        // Profiles the admin created are carried along.
+        let settings = settings_of(&[("llm_model", "old"), (SETTING_CUSTOM_PROFILES, mine)]);
+        let plan = plan_legacy_migration(&settings, &deployment).unwrap();
+        let ids: Vec<String> = plan.custom_profiles.unwrap().into_iter().map(|p| p.id).collect();
+        assert_eq!(ids, ["custom-9f1a2b3c", "legacy"]);
+
+        // A run that stopped before writing the record: the half-written profile is rebuilt
+        // from the old keys, which are still there, not doubled.
+        let stopped = serde_json::to_string(&[LlmProfile {
+            id: "legacy".into(),
+            name: LEGACY_PROFILE_NAME.into(),
+            base_url: "https://half-written.invalid/anthropic".into(),
+            model: "half".into(),
+            key_env: String::new(),
+        }])
+        .unwrap();
+        let settings = settings_of(&[("llm_model", "old"), (SETTING_CUSTOM_PROFILES, &stopped)]);
+        let customs = plan_legacy_migration(&settings, &deployment).unwrap().custom_profiles.unwrap();
+        assert_eq!(customs.len(), 1, "{customs:?}");
+        assert_eq!(customs[0].model, "old");
+        assert_eq!(customs[0].base_url, deployment.base_url);
+
+        // Once the record is there, a restart changes nothing.
+        let done = settings_of(&[
+            (SETTING_ACTIVE_PROFILE, "custom-9f1a2b3c"),
+            (SETTING_CUSTOM_PROFILES, mine),
+            ("llm_model", "old"),
+        ]);
+        assert_eq!(plan_legacy_migration(&done, &deployment), None);
+    }
+
     #[test]
     fn test_opencode_gateway_is_derived_from_the_base_url() {
         assert_eq!(
@@ -4963,6 +6067,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
 
         let config = LlmConfig {
             api_key: Some("k-test".into()),
+            key_env: "LLM_API_KEY_TEST".into(),
+            profile: "测试".into(),
             base_url: format!("http://{addr}"),
             model: "m".into(),
         };

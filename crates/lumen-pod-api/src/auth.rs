@@ -379,23 +379,12 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// LLM config with admin-editable DB settings overriding the env defaults
-    /// (`llm_model`, `llm_base_url`; empty or missing rows fall back to env).
+    /// LLM config of the active profile: its base URL, model and the key its environment
+    /// variable holds (`llm_active_profile`; INV-2725). The settings of INV-1295 —
+    /// `llm_model`, `llm_base_url` — are no longer read; the deployment's `LLM_*`
+    /// variables stand in only while no profile is on record or the settings cannot be read.
     pub async fn effective_llm(&self) -> crate::LlmConfig {
-        let mut cfg = self.llm.clone();
-        if let Ok(Some(v)) = self.store.get_setting("llm_model").await {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                cfg.model = v;
-            }
-        }
-        if let Ok(Some(v)) = self.store.get_setting("llm_base_url").await {
-            let v = v.trim().to_string();
-            if !v.is_empty() {
-                cfg.base_url = v;
-            }
-        }
-        cfg
+        crate::resolve_effective_llm(&self.store, &self.llm).await
     }
 }
 
