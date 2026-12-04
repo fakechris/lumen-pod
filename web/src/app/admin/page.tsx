@@ -25,11 +25,39 @@ interface Invite {
   accepted_at?: string;
 }
 
-interface SettingEntry {
-  value: string;
-  overridden: boolean;
-  default: string;
+/** One retained LLM configuration, as `GET /api/admin/llm/profiles` lists it. */
+interface LlmProfile {
+  id: string;
+  name: string;
+  baseUrl: string;
+  /** The model asked now: a stored override, else the profile's own. */
+  model: string;
+  defaultModel: string;
+  /** Environment variable holding the key; the key itself never reaches the panel. */
+  keyEnv: string;
+  builtin: boolean;
+  active: boolean;
+  keySet: boolean;
 }
+
+/** The profile list, which is also how every write to the profiles answers. */
+interface LlmProfileList {
+  /** Empty while none is on record: generation then uses the deployment's own variables. */
+  activeProfileId: string;
+  profiles: LlmProfile[];
+  /** What the next generation will use. */
+  effective: { profile: string; baseUrl: string; model: string; keyEnv: string; keySet: boolean };
+}
+
+/** What a custom profile is created or edited from. */
+interface ProfileDraft {
+  name: string;
+  baseUrl: string;
+  model: string;
+  keyEnv: string;
+}
+
+const EMPTY_DRAFT: ProfileDraft = { name: "", baseUrl: "", model: "", keyEnv: "" };
 
 interface LlmModelInfo {
   id: string;
@@ -46,10 +74,12 @@ interface LlmModelInfo {
   featured: boolean;
 }
 
-/** `GET /api/admin/llm/models`: the chat models the saved base URL's OpenCode gateway offers. */
+/** `GET /api/admin/llm/models`: the chat models an OpenCode gateway offers. */
 interface LlmModelCatalog {
   gateway: string;
   plan: "go" | "pay-as-you-go";
+  /** The Base URL the list was enumerated for. */
+  baseUrl: string;
   baseUrlComplete: boolean;
   models: LlmModelInfo[];
 }
@@ -65,20 +95,44 @@ interface ApiTokenEntry {
   revokedAt?: string | null;
 }
 
-const SETTING_LABELS: Record<string, { label: string; hint: string }> = {
-  llm_model: { label: "LLM Model", hint: "模型名，保存后立即生效（下一次生成开始使用），无需重启；OpenCode 网关可在下方枚举后选择" },
-  llm_base_url: { label: "LLM Base URL", hint: "Anthropic 兼容 API 地址；留空恢复部署默认" },
+/** A picker the model catalogue can be enumerated for: a profile on record, or the form. */
+const NEW_PROFILE_PICKER = "new";
+const PICKER_PREFIX = "profile:";
+const profilePicker = (id: string) => PICKER_PREFIX + id;
+
+const inputClass =
+  "px-3 py-1.5 rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none";
+const primaryButton =
+  "px-3 py-1.5 text-xs rounded-md bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white transition-colors";
+const quietButton =
+  "px-3 py-1.5 text-xs rounded-md border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors";
+const dangerButton =
+  "px-3 py-1.5 text-xs rounded-md border border-red-300 dark:border-red-800 text-red-600 dark:text-red-400 hover:bg-red-50 dark:hover:bg-red-950 disabled:opacity-50 transition-colors";
+const BADGE_TONES = {
+  gray: "bg-zinc-100 dark:bg-zinc-800 text-zinc-500",
+  blue: "bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-400",
+  green: "bg-green-100 dark:bg-green-950 text-green-700 dark:text-green-400",
+  red: "bg-red-100 dark:bg-red-950 text-red-700 dark:text-red-400",
 };
+const badge = (tone: keyof typeof BADGE_TONES) => `text-[10px] px-1.5 py-0.5 rounded font-mono ${BADGE_TONES[tone]}`;
 
 export default function AdminPage() {
   const { user, loading: authLoading } = useAuth();
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [invites, setInvites] = useState<Invite[]>([]);
-  const [settings, setSettings] = useState<Record<string, SettingEntry>>({});
-  const [settingDrafts, setSettingDrafts] = useState<Record<string, string>>({});
-  const [settingsSaving, setSettingsSaving] = useState(false);
+  const [profiles, setProfiles] = useState<LlmProfileList | null>(null);
+  // What is typed in each profile's model field; filled from the list until edited.
+  const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
+  // The profile write in flight, so the others wait rather than race it.
+  const [profileBusy, setProfileBusy] = useState<string | null>(null);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  const [editDraft, setEditDraft] = useState<ProfileDraft>(EMPTY_DRAFT);
+  const [newProfile, setNewProfile] = useState<ProfileDraft>(EMPTY_DRAFT);
+  // The catalogue belongs to one picker at a time: the one it was last enumerated for.
+  const [catalogFor, setCatalogFor] = useState<string | null>(null);
   const [llmCatalog, setLlmCatalog] = useState<LlmModelCatalog | null>(null);
-  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogLoading, setCatalogLoading] = useState<string | null>(null);
+  const [catalogErrorFor, setCatalogErrorFor] = useState<string | null>(null);
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [pickedModelId, setPickedModelId] = useState("");
   const [tokens, setTokens] = useState<ApiTokenEntry[]>([]);
@@ -90,12 +144,19 @@ export default function AdminPage() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [message, setMessage] = useState<string | null>(null);
 
+  const applyProfiles = (data: LlmProfileList) => {
+    setProfiles(data);
+    setModelDrafts((prev) =>
+      Object.fromEntries(data.profiles.map((p) => [p.id, prev[p.id] ?? p.model]))
+    );
+  };
+
   const fetchData = useCallback(async () => {
     try {
-      const [usersRes, invitesRes, settingsRes, tokensRes] = await Promise.all([
+      const [usersRes, invitesRes, profilesRes, tokensRes] = await Promise.all([
         fetch("/api/admin/users", { credentials: "include" }),
         fetch("/api/admin/invites", { credentials: "include" }),
-        fetch("/api/admin/settings", { credentials: "include" }),
+        fetch("/api/admin/llm/profiles", { credentials: "include" }),
         fetch("/api/admin/tokens", { credentials: "include" }),
       ]);
       if (usersRes.ok) {
@@ -106,11 +167,8 @@ export default function AdminPage() {
         const data = await invitesRes.json();
         setInvites(data.invites || []);
       }
-      if (settingsRes.ok) {
-        const data = await settingsRes.json();
-        const entries: Record<string, SettingEntry> = data.settings || {};
-        setSettings(entries);
-        setSettingDrafts(Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, v.value])));
+      if (profilesRes.ok) {
+        applyProfiles((await profilesRes.json()) as LlmProfileList);
       }
       if (tokensRes.ok) {
         const data = await tokensRes.json();
@@ -130,65 +188,219 @@ export default function AdminPage() {
     }
   }, [authLoading, user, fetchData]);
 
-  const saveSettings = async () => {    setSettingsSaving(true);
+  const errorText = (e: unknown, fallback: string) => (e instanceof Error && e.message) || fallback;
+
+  // Every profile write answers with the list, or an error to show.
+  const writeProfiles = async (path: string, init: RequestInit) => {
+    const res = await fetch(`/api/admin/llm/profiles${path}`, {
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      ...init,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    const list = data as LlmProfileList;
+    applyProfiles(list);
+    return list;
+  };
+
+  // One write at a time: each of them rewrites the whole custom-profile list.
+  const runProfileWrite = async (key: string, work: () => Promise<void>) => {
+    setProfileBusy(key);
     try {
-      const changed: Record<string, string> = {};
-      for (const [k, draft] of Object.entries(settingDrafts)) {
-        if (draft.trim() !== (settings[k]?.value ?? "")) changed[k] = draft.trim();
-      }
-      if (Object.keys(changed).length === 0) {
-        setMessage("设置没有变化");
-        return;
-      }
-      const res = await fetch("/api/admin/settings", {
-        method: "PATCH",
-        credentials: "include",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ settings: changed }),
-      });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      const data = await res.json();
-      const entries: Record<string, SettingEntry> = data.settings || {};
-      setSettings(entries);
-      setSettingDrafts(Object.fromEntries(Object.entries(entries).map(([k, v]) => [k, v.value])));
-      setMessage("设置已保存，下一次生成立即生效");
-    } catch (e: any) {
-      setMessage(e.message || "保存失败");
+      await work();
+    } catch (e) {
+      setMessage(errorText(e, "操作失败"));
     } finally {
-      setSettingsSaving(false);
+      setProfileBusy(null);
     }
   };
 
-  // Enumerates the *saved* base URL, so the list only ever reflects what is in effect.
-  const loadLlmCatalog = async () => {
-    setCatalogLoading(true);
+  // Enumerates for one picker: a profile's own Base URL and key, or the new-profile form's
+  // draft. The list is only ever shown under the picker it was enumerated for.
+  const loadCatalog = async (picker: string, query: Record<string, string>) => {
+    setCatalogLoading(picker);
+    setCatalogErrorFor(null);
     try {
-      const res = await fetch("/api/admin/llm/models", { credentials: "include" });
+      const res = await fetch(`/api/admin/llm/models?${new URLSearchParams(query)}`, {
+        credentials: "include",
+      });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-      setLlmCatalog(data as LlmModelCatalog);
-      setCatalogError(null);
-      setPickedModelId(settings.llm_model?.value ?? "");
+      const catalog = data as LlmModelCatalog;
+      setLlmCatalog(catalog);
+      setCatalogFor(picker);
+      const typed =
+        picker === NEW_PROFILE_PICKER
+          ? newProfile.model
+          : (modelDrafts[picker.slice(PICKER_PREFIX.length)] ?? "");
+      setPickedModelId(catalog.models.some((m) => m.id === typed) ? typed : "");
     } catch (e) {
       setLlmCatalog(null);
-      setCatalogError(e instanceof Error ? e.message : "枚举失败");
+      setCatalogFor(null);
+      setCatalogErrorFor(picker);
+      setCatalogError(errorText(e, "枚举失败"));
     } finally {
-      setCatalogLoading(false);
+      setCatalogLoading(null);
     }
   };
 
-  // Picking a model only fills the LLM Model draft; 保存设置 is still what makes it count.
+  // Picking a model fills the field; 保存 (or 新建) is still what makes it count.
   const pickModel = (id: string) => {
     setPickedModelId(id);
-    if (id) setSettingDrafts((prev) => ({ ...prev, llm_model: id }));
+    if (!id || catalogFor === null) return;
+    if (catalogFor === NEW_PROFILE_PICKER) {
+      setNewProfile((prev) => ({ ...prev, model: id }));
+    } else {
+      setModelDrafts((prev) => ({ ...prev, [catalogFor.slice(PICKER_PREFIX.length)]: id }));
+    }
   };
 
   const pickedModel = llmCatalog?.models.find((m) => m.id === pickedModelId) ?? null;
-  const baseUrlDirty =
-    (settingDrafts.llm_base_url ?? "").trim() !== (settings.llm_base_url?.value ?? "");
+  // Nothing else is sent while a write or an enumeration is in flight.
+  const idle = profileBusy === null && catalogLoading === null;
+
+  // What one picker was told: the list it was enumerated for, or why there is none.
+  const catalogBlock = (picker: string, draftBaseUrl?: string) => {
+    if (catalogLoading === picker) {
+      return <p className="text-xs text-zinc-400 mt-2">枚举中…</p>;
+    }
+    if (catalogErrorFor === picker && catalogError) {
+      return <p className="text-xs text-red-600 dark:text-red-400 mt-2">{catalogError}</p>;
+    }
+    if (catalogFor !== picker || !llmCatalog) return null;
+    // A draft's Base URL can change under the list; a stored profile's cannot.
+    const stale = draftBaseUrl !== undefined && draftBaseUrl.trim() !== llmCatalog.baseUrl;
+    return (
+      <div className="mt-2 space-y-1">
+        <p className="text-xs text-zinc-400 font-mono break-all">
+          {llmCatalog.plan === "go" ? "OpenCode Go" : "OpenCode 按量付费"} · {llmCatalog.gateway} ·{" "}
+          {llmCatalog.models.length} 个聊天模型
+        </p>
+        {!llmCatalog.baseUrlComplete && (
+          <p className="text-xs text-amber-600 dark:text-amber-400">
+            Base URL 应以 /anthropic 结尾，否则生成请求打不到 Messages 端点。
+          </p>
+        )}
+        {stale && (
+          <p className="text-xs text-zinc-400 break-all">
+            Base URL 改过了：这份清单是按 {llmCatalog.baseUrl} 枚举的，需要重新枚举。
+          </p>
+        )}
+        {llmCatalog.models.length === 0 ? (
+          <p className="text-xs text-zinc-400">网关没有返回可用的聊天模型。</p>
+        ) : (
+          <>
+            <select
+              value={pickedModelId}
+              onChange={(e) => pickModel(e.target.value)}
+              className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+            >
+              <option value="">— 选择一个模型，填入模型框 —</option>
+              {llmCatalog.models.map((m) => (
+                <option key={m.id} value={m.id}>
+                  {m.id}
+                  {` — ${m.name} · ${m.nativeApi || "?"}`}
+                </option>
+              ))}
+            </select>
+            {pickedModel && (
+              <p className="text-xs text-zinc-400 mt-1 break-all">
+                {[
+                  pickedModel.inputPrice != null &&
+                    `$${pickedModel.inputPrice} / $${pickedModel.outputPrice} 每百万 token（输入 / 输出）`,
+                  pickedModel.goMonthlyAllowance != null &&
+                    `Go 月额度 $${pickedModel.goMonthlyAllowance}`,
+                  pickedModel.peakMultiplier != null && `工作日高峰 ×${pickedModel.peakMultiplier}`,
+                  pickedModel.contextLimit != null &&
+                    `上下文 ${(pickedModel.contextLimit / 1_000_000).toFixed(1)}M`,
+                  pickedModel.trainsOnData && "会用请求数据训练",
+                  pickedModel.limitedRegions && "需先在 Console 放开区域",
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              </p>
+            )}
+          </>
+        )}
+      </div>
+    );
+  };
+
+  const storedModel = (list: LlmProfileList, id: string) =>
+    list.profiles.find((p) => p.id === id)?.model ?? "";
+
+  const activateProfile = (profile: LlmProfile) => {
+    if (
+      !profile.keySet &&
+      !confirm(
+        `「${profile.name}」的 key 未设置（环境变量 ${profile.keyEnv}），启用后生成会失败。仍要启用吗？`
+      )
+    ) {
+      return;
+    }
+    return runProfileWrite(profile.id, async () => {
+      await writeProfiles(`/${profile.id}/activate`, { method: "POST" });
+      setMessage(`已启用「${profile.name}」，下一次生成立即生效`);
+    });
+  };
+
+  // An empty model asks for the profile's own default again.
+  const saveModel = (profile: LlmProfile, model: string) =>
+    runProfileWrite(`${profile.id}:model`, async () => {
+      const list = await writeProfiles(`/${profile.id}/model`, {
+        method: "PATCH",
+        body: JSON.stringify({ model }),
+      });
+      const saved = storedModel(list, profile.id);
+      setModelDrafts((prev) => ({ ...prev, [profile.id]: saved }));
+      setMessage(`「${profile.name}」的模型已设为 ${saved}，下一次生成立即生效`);
+    });
+
+  const canCreateProfile =
+    newProfile.name.trim() !== "" &&
+    newProfile.baseUrl.trim() !== "" &&
+    newProfile.model.trim() !== "";
+
+  const createProfile = () =>
+    runProfileWrite(NEW_PROFILE_PICKER, async () => {
+      const list = await writeProfiles("", {
+        method: "POST",
+        body: JSON.stringify(newProfile),
+      });
+      const created = list.profiles.find((p) => !profiles?.profiles.some((known) => known.id === p.id));
+      setNewProfile(EMPTY_DRAFT);
+      setLlmCatalog(null);
+      setCatalogFor(null);
+      setMessage(created ? `已新建「${created.name}」；点它前面的单选框即可启用` : "已新建配置");
+    });
+
+  const startEdit = (profile: LlmProfile) => {
+    setEditingId(profile.id);
+    setEditDraft({
+      name: profile.name,
+      baseUrl: profile.baseUrl,
+      model: modelDrafts[profile.id] ?? profile.model,
+      keyEnv: profile.keyEnv,
+    });
+  };
+
+  const saveEdit = (profile: LlmProfile) =>
+    runProfileWrite(profile.id, async () => {
+      const list = await writeProfiles(`/${profile.id}`, { method: "PATCH", body: JSON.stringify(editDraft) });
+      setEditingId(null);
+      setModelDrafts((prev) => ({ ...prev, [profile.id]: storedModel(list, profile.id) }));
+      setMessage(`「${list.profiles.find((p) => p.id === profile.id)?.name ?? profile.name}」已保存`);
+    });
+
+  const deleteProfile = (profile: LlmProfile) => {
+    if (!confirm(`确定删除配置「${profile.name}」吗？`)) return;
+    return runProfileWrite(profile.id, async () => {
+      await writeProfiles(`/${profile.id}`, { method: "DELETE" });
+      setEditingId((id) => (id === profile.id ? null : id));
+      setMessage(`已删除「${profile.name}」`);
+    });
+  };
 
   const createToken = async () => {
     if (!newTokenName.trim()) return;
@@ -341,137 +553,235 @@ export default function AdminPage() {
           </div>
         )}
 
-        {/* Settings Section */}
+        {/* LLM profiles: every configuration kept, one of them active */}
         <section>
           <h2 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100 mb-4">
             Settings
           </h2>
           <div className="p-4 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
-            {Object.entries(SETTING_LABELS).map(([key, meta]) => {
-              const entry = settings[key];
-              if (!entry) return null;
-              const dirty = (settingDrafts[key] ?? "").trim() !== entry.value;
-              return (
-                <div key={key}>
-                  <label className="flex items-center gap-2 text-sm font-medium text-zinc-700 dark:text-zinc-300 mb-1">
-                    {meta.label}
-                    <span
-                      className={`text-[10px] px-1.5 py-0.5 rounded font-mono ${
-                        entry.overridden
-                          ? "bg-blue-100 dark:bg-blue-950 text-blue-700 dark:text-blue-400"
-                          : "bg-zinc-100 dark:bg-zinc-800 text-zinc-500"
-                      }`}
-                    >
-                      {entry.overridden ? "自定义" : "部署默认"}
-                    </span>
-                    {dirty && (
-                      <span className="text-[10px] px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-700 dark:text-amber-400">
-                        未保存
-                      </span>
-                    )}
-                  </label>
-                  <input
-                    value={settingDrafts[key] ?? ""}
-                    onChange={(e) => setSettingDrafts((prev) => ({ ...prev, [key]: e.target.value }))}
-                    placeholder={entry.default}
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none"
-                  />
-                  <p className="text-xs text-zinc-400 mt-1">
-                    {meta.hint}。当前生效值：{entry.value}
-                  </p>
-                </div>
-              );
-            })}
-            {/* Model catalogue, enumerated from the saved base URL's OpenCode gateway */}
-            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800">
-              <div className="flex flex-wrap items-center gap-2 mb-2">
-                <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
-                  可用模型
-                </label>
-                <button
-                  onClick={loadLlmCatalog}
-                  disabled={catalogLoading}
-                  className="text-xs px-2.5 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
-                  title="向当前生效的 LLM Base URL 所在的 OpenCode 网关拉取模型清单"
-                >
-                  {catalogLoading ? "枚举中…" : "从网关枚举"}
-                </button>
-                {llmCatalog && (
-                  <span className="text-xs text-zinc-400 font-mono break-all">
-                    {llmCatalog.plan === "go" ? "OpenCode Go" : "OpenCode 按量付费"} · {llmCatalog.gateway} ·{" "}
-                    {llmCatalog.models.length} 个聊天模型
-                  </span>
-                )}
-              </div>
-              {catalogError && (
-                <p className="text-xs text-red-600 dark:text-red-400 mb-1">{catalogError}</p>
-              )}
-              {llmCatalog && !llmCatalog.baseUrlComplete && (
-                <p className="text-xs text-amber-600 dark:text-amber-400 mb-1">
-                  Base URL 应以 /anthropic 结尾，否则生成请求打不到 Messages 端点。
-                </p>
-              )}
-              {llmCatalog && baseUrlDirty && (
-                <p className="text-xs text-zinc-400 mb-1">
-                  Base URL 有未保存的修改：清单按已保存的值枚举，保存后需要重新枚举。
-                </p>
-              )}
-              {llmCatalog && llmCatalog.models.length > 0 && (
-                <>
-                  <select
-                    value={pickedModelId}
-                    onChange={(e) => pickModel(e.target.value)}
-                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+            <p className="text-xs text-zinc-400">
+              多组 LLM 配置都留着，切换只改启用哪一组：下一次生成立即生效，不用改 .env、不用重启。
+              key 只放在环境变量里，这里只记变量名。
+            </p>
+            {profiles && (
+              <p className="text-xs text-zinc-500 dark:text-zinc-400 break-all">
+                当前生效：{profiles.effective.profile} · {profiles.effective.model} ·{" "}
+                {profiles.effective.baseUrl} · {profiles.effective.keyEnv}（
+                {profiles.effective.keySet ? "已设置" : "未设置"}）
+              </p>
+            )}
+            {profiles && profiles.activeProfileId === "" && (
+              <p className="text-xs text-amber-600 dark:text-amber-400">
+                没有启用任何一组：按部署的环境变量调用。
+              </p>
+            )}
+            <div className="space-y-3">
+              {profiles?.profiles.map((profile) => {
+                const picker = profilePicker(profile.id);
+                const draft = modelDrafts[profile.id] ?? profile.model;
+                return (
+                  <div
+                    key={profile.id}
+                    className={`p-3 rounded-lg border ${
+                      profile.active
+                        ? "border-blue-400 dark:border-blue-600 bg-blue-50 dark:bg-blue-950/40"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950"
+                    }`}
                   >
-                    <option value="">— 选择一个模型，填入上方的 LLM Model —</option>
-                    {llmCatalog.models.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {m.id}
-                        {m.id === settings.llm_model?.value ? "（当前生效）" : ""}
-                        {` — ${m.name} · ${m.nativeApi || "?"}`}
-                      </option>
-                    ))}
-                  </select>
-                  {pickedModel && (
-                    <p className="text-xs text-zinc-400 mt-1 break-all">
-                      {[
-                        pickedModel.inputPrice != null &&
-                          `$${pickedModel.inputPrice} / $${pickedModel.outputPrice} 每百万 token（输入 / 输出）`,
-                        pickedModel.goMonthlyAllowance != null &&
-                          `Go 月额度 $${pickedModel.goMonthlyAllowance}`,
-                        pickedModel.peakMultiplier != null && `工作日高峰 ×${pickedModel.peakMultiplier}`,
-                        pickedModel.contextLimit != null &&
-                          `上下文 ${(pickedModel.contextLimit / 1_000_000).toFixed(1)}M`,
-                        pickedModel.trainsOnData && "会用请求数据训练",
-                        pickedModel.limitedRegions && "需先在 Console 放开区域",
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </p>
-                  )}
-                </>
-              )}
-              {llmCatalog && llmCatalog.models.length === 0 && (
-                <p className="text-xs text-zinc-400">网关没有返回可用的聊天模型。</p>
-              )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <label className="flex items-center gap-2 cursor-pointer">
+                        <input
+                          type="radio"
+                          name="llm-active-profile"
+                          checked={profile.active}
+                          disabled={!idle || profile.active}
+                          onChange={() => activateProfile(profile)}
+                          aria-label={`启用「${profile.name}」`}
+                          title="启用这组配置"
+                          className="accent-blue-600"
+                        />
+                        <span className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                          {profile.name}
+                        </span>
+                      </label>
+                      <span className={badge(profile.builtin ? "gray" : "blue")}>
+                        {profile.builtin ? "内置" : "自定义"}
+                      </span>
+                      {profile.active && <span className={badge("green")}>启用中</span>}
+                      <span
+                        className={badge(profile.keySet ? "gray" : "red")}
+                        title={`从环境变量 ${profile.keyEnv} 读取 key`}
+                      >
+                        {profile.keySet ? "key 已设置" : "key 未设置"} · {profile.keyEnv}
+                      </span>
+                    </div>
+                    {editingId === profile.id ? (
+                      <div className="mt-2 space-y-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <input
+                            value={editDraft.name}
+                            onChange={(e) => setEditDraft((prev) => ({ ...prev, name: e.target.value }))}
+                            placeholder="名称"
+                            aria-label="配置名称"
+                            className={inputClass}
+                          />
+                          <input
+                            value={editDraft.baseUrl}
+                            onChange={(e) => setEditDraft((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                            placeholder="Base URL"
+                            aria-label="配置 Base URL"
+                            className={inputClass}
+                          />
+                          <input
+                            value={editDraft.model}
+                            onChange={(e) => setEditDraft((prev) => ({ ...prev, model: e.target.value }))}
+                            placeholder="模型"
+                            aria-label="配置模型"
+                            className={inputClass}
+                          />
+                          <input
+                            value={editDraft.keyEnv}
+                            onChange={(e) => setEditDraft((prev) => ({ ...prev, keyEnv: e.target.value }))}
+                            placeholder="key 的环境变量名，留空为 LLM_API_KEY"
+                            aria-label="配置 key 的环境变量名"
+                            className={inputClass}
+                          />
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => saveEdit(profile)}
+                            disabled={
+                              !idle ||
+                              editDraft.name.trim() === "" ||
+                              editDraft.baseUrl.trim() === "" ||
+                              editDraft.model.trim() === ""
+                            }
+                            className={primaryButton}
+                          >
+                            保存
+                          </button>
+                          <button onClick={() => setEditingId(null)} disabled={!idle} className={quietButton}>
+                            取消
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        <p className="text-xs text-zinc-400 font-mono break-all mt-1">{profile.baseUrl}</p>
+                        <div className="flex flex-wrap items-center gap-2 mt-2">
+                          <span className="text-xs text-zinc-500 dark:text-zinc-400">模型</span>
+                          <input
+                            value={draft}
+                            onChange={(e) =>
+                              setModelDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))
+                            }
+                            aria-label={`「${profile.name}」的模型`}
+                            className={`${inputClass} flex-1 min-w-48`}
+                          />
+                          <button
+                            onClick={() => saveModel(profile, draft)}
+                            disabled={!idle || draft.trim() === "" || draft.trim() === profile.model}
+                            className={primaryButton}
+                          >
+                            保存
+                          </button>
+                          {profile.model !== profile.defaultModel && (
+                            <button
+                              onClick={() => saveModel(profile, "")}
+                              disabled={!idle}
+                              className={quietButton}
+                              title={`恢复为这组配置的默认模型 ${profile.defaultModel}`}
+                            >
+                              恢复默认
+                            </button>
+                          )}
+                          <button
+                            onClick={() => loadCatalog(picker, { profileId: profile.id })}
+                            disabled={!idle}
+                            className={quietButton}
+                            title="用这组配置自己的 Base URL 和 key 拉 OpenCode 网关的模型清单，不必先启用"
+                          >
+                            {catalogLoading === picker ? "枚举中…" : "从网关枚举"}
+                          </button>
+                          {!profile.builtin && (
+                            <>
+                              <button onClick={() => startEdit(profile)} disabled={!idle} className={quietButton}>
+                                编辑
+                              </button>
+                              <button
+                                onClick={() => deleteProfile(profile)}
+                                disabled={!idle || profile.active}
+                                className={dangerButton}
+                                title={profile.active ? "正在启用的配置不能删除：先启用另一组" : undefined}
+                              >
+                                删除
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {catalogBlock(picker)}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
             </div>
-            <div className="flex gap-2 pt-1">
-              <button
-                onClick={saveSettings}
-                disabled={settingsSaving}
-                className="px-4 py-2 text-sm rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white transition-colors"
-              >
-                {settingsSaving ? "保存中…" : "保存设置"}
-              </button>
-              <button
-                onClick={() =>
-                  setSettingDrafts(Object.fromEntries(Object.keys(SETTING_LABELS).map((k) => [k, ""])))
-                }
-                className="px-4 py-2 text-sm rounded-lg border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-                title="清空所有自定义值（保存后回到部署默认）"
-              >
-                恢复部署默认
-              </button>
+            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800 space-y-2">
+              <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">新建配置</label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <input
+                  value={newProfile.name}
+                  onChange={(e) => setNewProfile((prev) => ({ ...prev, name: e.target.value }))}
+                  placeholder="名称，如 DeepSeek"
+                  aria-label="新配置的名称"
+                  className={inputClass}
+                />
+                <input
+                  value={newProfile.baseUrl}
+                  onChange={(e) => setNewProfile((prev) => ({ ...prev, baseUrl: e.target.value }))}
+                  placeholder="Base URL，如 https://api.deepseek.com/anthropic"
+                  aria-label="新配置的 Base URL"
+                  className={inputClass}
+                />
+                <input
+                  value={newProfile.model}
+                  onChange={(e) => setNewProfile((prev) => ({ ...prev, model: e.target.value }))}
+                  placeholder="模型，如 deepseek-chat"
+                  aria-label="新配置的模型"
+                  className={inputClass}
+                />
+                <input
+                  value={newProfile.keyEnv}
+                  onChange={(e) => setNewProfile((prev) => ({ ...prev, keyEnv: e.target.value }))}
+                  placeholder="key 的环境变量名，留空为 LLM_API_KEY"
+                  aria-label="新配置 key 的环境变量名"
+                  className={inputClass}
+                />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={createProfile}
+                  disabled={!idle || !canCreateProfile}
+                  className={primaryButton}
+                >
+                  {profileBusy === NEW_PROFILE_PICKER ? "新建中…" : "新建"}
+                </button>
+                <button
+                  onClick={() =>
+                    loadCatalog(NEW_PROFILE_PICKER, { baseUrl: newProfile.baseUrl, keyEnv: newProfile.keyEnv })
+                  }
+                  disabled={!idle || newProfile.baseUrl.trim() === ""}
+                  className={quietButton}
+                  title="按表单里的 Base URL 拉 OpenCode 网关的模型清单，不必先新建"
+                >
+                  {catalogLoading === NEW_PROFILE_PICKER ? "枚举中…" : "从网关枚举"}
+                </button>
+              </div>
+              <p className="text-xs text-zinc-400">
+                key 不在这里填：在 .env 里放一个 LLM_API_KEY 或 LLM_API_KEY_ 开头的变量并重启 api
+                容器，这里只记它的名字。
+              </p>
+              {catalogBlock(NEW_PROFILE_PICKER, newProfile.baseUrl)}
             </div>
           </div>
         </section>

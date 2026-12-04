@@ -37,6 +37,7 @@ services:
       ADMIN_EMAILS: ${ADMIN_EMAILS:-fakechris@gmail.com}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3000}
       LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_API_KEY_OPENCODE: ${LLM_API_KEY_OPENCODE:-}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.minimaxi.com/anthropic}
       LLM_MODEL: ${LLM_MODEL:-MiniMax-M3.1-Flash-Preview}
       AUDIO_DIR: /data/audio
