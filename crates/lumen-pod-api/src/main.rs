@@ -213,6 +213,7 @@ async fn run_server(database_url: &str) {
             "/api/admin/settings",
             get(get_admin_settings).patch(update_admin_settings),
         )
+        .route("/api/admin/llm/models", get(list_admin_llm_models))
         .route(
             "/api/admin/tokens",
             get(list_admin_tokens).post(create_admin_token),
@@ -480,6 +481,56 @@ const CHAPTER_TASK_TIMEOUT_MS: u64 = 1_200_000; // 20 minutes per chapter deep-r
 const LLM_STREAM_TOTAL_TIMEOUT_SECS: u64 = 5_400; // 90 minutes wall-clock cap
 const LLM_STREAM_CHUNK_IDLE_TIMEOUT_SECS: u64 = 240; // 4 minutes max silence between SSE chunks
 
+/// What every LLM request says it is. OpenCode's gateway asks each client to name itself
+/// rather than send an SDK or HTTP-library name.
+fn client_user_agent() -> String {
+    format!("lumen-pod/{}", env!("CARGO_PKG_VERSION"))
+}
+
+/// The id of one conversation, sent as `x-opencode-session`. OpenCode Go requires it on
+/// every chat request (400 `MissingSessionID`, before the key is even looked at) and
+/// routes and caches by it. Same conversation → same id in every process; 32 hex
+/// characters, so it says nothing about the episode or user behind it.
+fn model_session_id(conversation: &str) -> String {
+    auth::sha256_hex(&format!("lumen-pod-model-session-v1\n{conversation}"))[..32].to_string()
+}
+
+/// A request that could not be sent, with its causes. reqwest's own message stops at
+/// `error sending request`, which does not say whether it was DNS, a refused connection,
+/// TLS or a proxy — the first things to tell apart when a gateway does not answer.
+fn request_error(e: &reqwest::Error) -> String {
+    let mut message = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        message.push_str("：");
+        message.push_str(&c.to_string());
+        cause = c.source();
+    }
+    message
+}
+
+/// What the gateway said when it refused, in its own words when it put them in a JSON
+/// message; the body as it is when it did not.
+fn gateway_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            [
+                v["error"]["message"].as_str(),
+                v["message"].as_str(),
+                v["error"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|m| !m.trim().is_empty())
+            .map(str::to_string)
+        });
+    match message {
+        Some(m) => format!("OpenCode 网关返回 {status}：{m}"),
+        None => format!("OpenCode 网关返回 {status}：{}", truncate_chars(body, 300)),
+    }
+}
+
 /// Call LLM using the Anthropic Messages API format with `stream: true` and an explicit `max_tokens` budget.
 /// Uses per-chunk idle timeout (`LLM_STREAM_CHUNK_IDLE_TIMEOUT_SECS`) so 2-4 hour podcast generations
 /// taking 10-25 minutes are never cut off as long as SSE chunks continue to arrive.
@@ -488,6 +539,7 @@ async fn call_llm_anthropic_with_tokens(
     system: &str,
     messages: &[serde_json::Value],
     max_tokens: u32,
+    session: &str,
 ) -> Result<String, String> {
     let api_key = match &config.api_key {
         Some(k) => k,
@@ -506,6 +558,8 @@ async fn call_llm_anthropic_with_tokens(
         .header("x-api-key", api_key.as_str())
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
+        .header("user-agent", client_user_agent())
+        .header("x-opencode-session", session)
         .json(&serde_json::json!({
             "model": config.model,
             "max_tokens": max_tokens,
@@ -541,7 +595,7 @@ async fn call_llm_anthropic_with_tokens(
             let body = String::from_utf8_lossy(&raw_bytes);
             extract_llm_text_from_sse_or_json(&body)
         }
-        Err(e) => Err(format!("Failed to call LLM: {e}")),
+        Err(e) => Err(format!("Failed to call LLM: {}", request_error(&e))),
     }
 }
 
@@ -550,8 +604,9 @@ async fn call_llm_anthropic(
     config: &LlmConfig,
     system: &str,
     messages: &[serde_json::Value],
+    session: &str,
 ) -> Result<String, String> {
-    call_llm_anthropic_with_tokens(config, system, messages, 24_576).await
+    call_llm_anthropic_with_tokens(config, system, messages, 24_576, session).await
 }
 
 // ---- Episode Handlers ----
@@ -1486,6 +1541,168 @@ async fn update_admin_settings(
     (StatusCode::OK, Json(admin_settings_payload(&state).await)).into_response()
 }
 
+// ---- Admin: LLM model catalogue ----
+
+/// One chat model an OpenCode gateway offers, as the Admin Panel lists it.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmModelInfo {
+    id: String,
+    name: String,
+    /// The API the model speaks natively; every other text API is translated by the gateway.
+    native_api: String,
+    context_limit: Option<u64>,
+    output_limit: Option<u64>,
+    /// USD per 1M tokens.
+    input_price: Option<f64>,
+    output_price: Option<f64>,
+    /// The largest surcharge the gateway applies at peak hours, when it applies one.
+    peak_multiplier: Option<f64>,
+    /// What the Go plan covers per month when only this model is used (Go gateway only).
+    go_monthly_allowance: Option<f64>,
+    /// The provider may train on request data.
+    trains_on_data: bool,
+    /// Served only from regions a workspace has to opt into.
+    limited_regions: bool,
+    featured: bool,
+}
+
+/// An OpenCode gateway base URL as pod stores it — `…/inference/go/anthropic` (Go
+/// subscription) or `…/inference/anthropic` (pay-as-you-go) — to the gateway root its
+/// model list hangs off (`<root>/v1/models`) and the plan it serves. `None` for any
+/// other endpoint: there is no model list to enumerate there.
+fn opencode_gateway(base_url: &str) -> Option<(String, &'static str)> {
+    let (scheme, rest) = base_url.trim().trim_end_matches('/').split_once("://")?;
+    let (authority, path) = rest.split_once('/')?;
+    let path = path.trim_end_matches('/');
+    let root_path = path.strip_suffix("/anthropic").unwrap_or(path);
+    let plan = match root_path {
+        "inference/go" => "go",
+        "inference" => "pay-as-you-go",
+        _ => return None,
+    };
+    Some((format!("{scheme}://{authority}/{root_path}"), plan))
+}
+
+/// The gateway's model list (`{"object":"list","data":[…]}`) reduced to the chat models
+/// pod may use, featured ones first. Decision, embedding and other non-chat types are
+/// dropped, and so are the free models: they answer OpenCode's own clients alone.
+fn opencode_chat_models(list: &serde_json::Value) -> Vec<LlmModelInfo> {
+    use serde_json::Value;
+    let price = |v: &Value| v["price"].as_f64();
+    let mut models: Vec<LlmModelInfo> = list["data"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|m| m["type"] == "chat")
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?.to_string();
+                    let input_price = price(&m["cost"]["text"]["input"]);
+                    // Only the Go list carries a `go` object; there a null allowance marks a free model.
+                    let go = &m["go"];
+                    let free = id.ends_with("-free")
+                        || input_price == Some(0.0)
+                        || (go.is_object() && go["monthly_usage"].is_null());
+                    if free {
+                        return None;
+                    }
+                    Some(LlmModelInfo {
+                        name: m["name"].as_str().unwrap_or(&id).to_string(),
+                        native_api: m["recommended_api"].as_str().unwrap_or("").to_string(),
+                        context_limit: m["limit"]["context"].as_u64(),
+                        output_limit: m["limit"]["output"].as_u64(),
+                        output_price: price(&m["cost"]["text"]["output"]),
+                        peak_multiplier: m["cost"]["multipliers"]
+                            .as_array()
+                            .and_then(|ms| {
+                                ms.iter()
+                                    .map(|x| x["factor"].as_f64())
+                                    .collect::<Option<Vec<_>>>()
+                            })
+                            .and_then(|factors| factors.into_iter().reduce(f64::max)),
+                        go_monthly_allowance: go["monthly_usage"]["go"].as_f64(),
+                        trains_on_data: go["training"].as_bool().unwrap_or(false),
+                        limited_regions: go["limited_regions"].as_bool().unwrap_or(false),
+                        featured: go["featured"].as_bool().unwrap_or(false),
+                        id,
+                        input_price,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    models.sort_by(|a, b| b.featured.cmp(&a.featured).then_with(|| a.id.cmp(&b.id)));
+    models
+}
+
+/// `GET /api/admin/llm/models` — the chat models the configured OpenCode gateway offers,
+/// for the Admin Panel's model picker. Enumerates the *saved* base URL: a draft the admin
+/// has not saved yet is not in effect, so it is not the one asked.
+async fn list_admin_llm_models(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let llm = state.effective_llm().await;
+    let Some((root, plan)) = opencode_gateway(&llm.base_url) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({
+                "error": "当前 LLM Base URL 不是 OpenCode 网关，无法枚举模型；请直接填写模型名",
+            })),
+        )
+            .into_response();
+    };
+
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(20))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    // Both gateways list their models without a credential; a credential that is sent is
+    // checked, so a wrong key fails here, in the Admin Panel, before any model call. It
+    // goes where every LLM call already sends it.
+    let mut request = client
+        .get(format!("{root}/v1/models"))
+        .header("user-agent", client_user_agent());
+    if let Some(key) = llm.api_key.as_deref().filter(|k| !k.is_empty()) {
+        request = request.bearer_auth(key);
+    }
+    let response = match request.send().await {
+        Ok(r) => r,
+        Err(e) => return err_502(format!("无法连接 OpenCode 网关：{}", request_error(&e))),
+    };
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return err_502(gateway_error_message(status, &body));
+    }
+    let list: serde_json::Value = match response.json().await {
+        Ok(v) => v,
+        Err(e) => return err_502(format!("OpenCode 网关的模型清单无法解析：{e}")),
+    };
+    // pod posts to `<base_url>/v1/messages`; without the `/anthropic` suffix that is not
+    // the Messages endpoint, whatever the model list says.
+    let base_url_complete = llm
+        .base_url
+        .trim()
+        .trim_end_matches('/')
+        .ends_with("/anthropic");
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "gateway": root,
+            "plan": plan,
+            "baseUrlComplete": base_url_complete,
+            "models": opencode_chat_models(&list),
+        })),
+    )
+        .into_response()
+}
+
 fn detect_audio_ext(bytes: &[u8]) -> &'static str {
     if bytes.len() < 12 {
         return "mp3";
@@ -1882,7 +2099,15 @@ async fn create_chat_with_ai(
     }
 
     let llm = state.effective_llm().await;
-    let assistant_content = match call_llm_anthropic(&llm, &system, &messages).await {
+    // The default conversation on an episode is one per user.
+    let assistant_content = match call_llm_anthropic(
+        &llm,
+        &system,
+        &messages,
+        &model_session_id(&format!("chat:{id}:{}", viewer.user_id)),
+    )
+    .await
+    {
         Ok(text) => text,
         Err(err) => {
             return (
@@ -2088,7 +2313,14 @@ async fn send_session_chat(
     }
 
     let llm = state.effective_llm().await;
-    let assistant_content = match call_llm_anthropic(&llm, &system, &messages).await {
+    let assistant_content = match call_llm_anthropic(
+        &llm,
+        &system,
+        &messages,
+        &model_session_id(&format!("chat-session:{sid}")),
+    )
+    .await
+    {
         Ok(text) => text,
         Err(err) => {
             return (
@@ -2592,7 +2824,10 @@ async fn chapter_deep_read(
     tokio::spawn(async move {
         let llm = state_clone.effective_llm().await;
         let messages = vec![serde_json::json!({"role": "user", "content": prompt})];
-        match call_llm_anthropic_with_tokens(&llm, &system, &messages, 24_576).await {
+        // One session per episode, shared with the batch deep-read: every chapter sends
+        // the same system prompt, which the gateway can then serve from its cache.
+        let session = model_session_id(&format!("deep-read:{id_clone}"));
+        match call_llm_anthropic_with_tokens(&llm, &system, &messages, 24_576, &session).await {
             Ok(content) => {
                 if let Err(e) = state_clone
                     .store
@@ -2992,7 +3227,8 @@ async fn episode_article(
     tokio::spawn(async move {
         let llm = state_clone.effective_llm().await;
         let messages = vec![serde_json::json!({"role": "user", "content": user_prompt})];
-        match call_llm_anthropic_with_tokens(&llm, &system, &messages, 40_960).await {
+        let session = model_session_id(&format!("article:{id_clone}"));
+        match call_llm_anthropic_with_tokens(&llm, &system, &messages, 40_960, &session).await {
             Ok(raw_output) => {
                 let (title, content) = extract_markdown_title(&raw_output, &fallback_title);
                 let article = lumen_pod_core::episode::Article {
@@ -3292,7 +3528,13 @@ async fn batch_deep_read_worker(state: AppState, episode_id: String, pending: Ve
         let llm = state.effective_llm().await;
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(600),
-            call_llm_anthropic_with_tokens(&llm, &system, &messages, 24_576),
+            call_llm_anthropic_with_tokens(
+                &llm,
+                &system,
+                &messages,
+                24_576,
+                &model_session_id(&format!("deep-read:{episode_id}")),
+            ),
         ).await;
 
         let is_ok = match result {
@@ -3876,6 +4118,10 @@ fn err_500(e: impl std::fmt::Display) -> axum::response::Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Json(serde_json::json!({"error": e.to_string()}))).into_response()
 }
 
+fn err_502(e: impl std::fmt::Display) -> axum::response::Response {
+    (StatusCode::BAD_GATEWAY, Json(serde_json::json!({"error": e.to_string()}))).into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4433,6 +4679,279 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         assert_eq!(
             formatted,
             "[11:33] Mark Zuckerberg: When you're doing MMA, you get 60 seconds between rounds. [11:51] You're completely exhausted. [1:06:27] And at the end of the hour we scale up. \n"
+        );
+    }
+
+    #[test]
+    fn test_client_user_agent_and_model_session_id() {
+        let ua = client_user_agent();
+        assert!(ua.starts_with("lumen-pod/"), "{ua}");
+        assert!(ua.is_ascii() && !ua.contains(['\n', '\r']), "{ua}");
+
+        // Same conversation → same id; another conversation → another id; 32 hex
+        // characters that name neither the episode nor the user behind them.
+        let a = model_session_id("article:episode-1");
+        assert_eq!(a, model_session_id("article:episode-1"));
+        assert_ne!(a, model_session_id("deep-read:episode-1"));
+        assert_eq!(a.len(), 32);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!a.contains("episode"));
+    }
+
+    /// A request nobody answers names the cause, not only `error sending request`.
+    #[tokio::test]
+    async fn test_request_error_names_the_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        // Straight to the closed port: a developer machine's system proxy would answer
+        // for it with an error page of its own, and a response is not a failed request.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .err()
+            .unwrap();
+        let message = request_error(&err);
+        assert!(message.starts_with(&err.to_string()), "{message}");
+        assert!(message.contains("refused"), "{message}");
+    }
+
+    #[test]
+    fn test_gateway_error_message_quotes_the_gateway() {
+        let unauthorized = reqwest::StatusCode::UNAUTHORIZED;
+        let refused = r#"{"error":{"type":"authentication_error","message":"Invalid credential"}}"#;
+        assert_eq!(
+            gateway_error_message(unauthorized, refused),
+            "OpenCode 网关返回 401 Unauthorized：Invalid credential"
+        );
+        assert_eq!(
+            gateway_error_message(unauthorized, r#"{"message":"nope"}"#),
+            "OpenCode 网关返回 401 Unauthorized：nope"
+        );
+        assert_eq!(
+            gateway_error_message(unauthorized, r#"{"error":"nope"}"#),
+            "OpenCode 网关返回 401 Unauthorized：nope"
+        );
+        // Nothing to quote: the body as it is, cut like any long one.
+        let html =
+            gateway_error_message(reqwest::StatusCode::BAD_GATEWAY, "<html>bad gateway</html>");
+        assert_eq!(
+            html,
+            "OpenCode 网关返回 502 Bad Gateway：<html>bad gateway</html>"
+        );
+        let bare = gateway_error_message(unauthorized, r#"{"object":"list"}"#);
+        assert_eq!(
+            bare,
+            r#"OpenCode 网关返回 401 Unauthorized：{"object":"list"}"#
+        );
+        let empty = gateway_error_message(unauthorized, "");
+        assert_eq!(empty, "OpenCode 网关返回 401 Unauthorized：");
+    }
+
+    #[test]
+    fn test_opencode_gateway_is_derived_from_the_base_url() {
+        assert_eq!(
+            opencode_gateway("https://opencode.ai/inference/go/anthropic"),
+            Some(("https://opencode.ai/inference/go".to_string(), "go"))
+        );
+        assert_eq!(
+            opencode_gateway("https://opencode.ai/inference/anthropic/"),
+            Some(("https://opencode.ai/inference".to_string(), "pay-as-you-go"))
+        );
+        // A loopback stand-in for the gateway, as the wire test below uses.
+        assert_eq!(
+            opencode_gateway("http://127.0.0.1:5488/inference/go/anthropic"),
+            Some(("http://127.0.0.1:5488/inference/go".to_string(), "go"))
+        );
+        for other in [
+            "https://api.minimaxi.com/anthropic",
+            "https://api.deepseek.com/anthropic",
+            "https://opencode.ai/zen/v1",
+            "https://opencode.ai/inference/other/anthropic",
+            "opencode.ai/inference/go/anthropic",
+            "",
+        ] {
+            assert_eq!(opencode_gateway(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_opencode_chat_models_keeps_paid_chat_models_only() {
+        let list = serde_json::json!({"object": "list", "data": [
+            {"id": "zeta-model", "type": "chat", "name": "Zeta", "recommended_api": "chat-completions",
+             "limit": {"context": 1000000, "output": 131072},
+             "cost": {"text": {"input": {"price": 0.15}, "output": {"price": 0.6}},
+                      "multipliers": [{"when": {}, "factor": 1.5}, {"when": {}, "factor": 2}]},
+             "go": {"monthly_usage": {"go": 100, "go-plus": 200}, "training": false, "zdr": true,
+                    "limited_regions": false, "featured": false}},
+            {"id": "alpha-model", "type": "chat", "name": "Alpha", "recommended_api": "messages",
+             "limit": {"context": 1000000, "output": 128000},
+             "cost": {"text": {"input": {"price": 0.1}, "output": {"price": 0.5}}},
+             "go": {"monthly_usage": {"go": 15}, "training": true, "zdr": false,
+                    "limited_regions": true, "featured": true}},
+            {"id": "free-tier", "type": "chat",
+             "cost": {"text": {"input": {"price": 0}, "output": {"price": 0}}}},
+            {"id": "pay-as-you-go-only", "type": "chat", "name": "Payg", "recommended_api": "chat-completions",
+             "limit": {"context": 500000, "output": 500000},
+             "cost": {"text": {"input": {"price": 2}, "output": {"price": 6}}}},
+            {"id": "gift", "type": "chat", "name": "Gift",
+             "cost": {"text": {"input": {"price": 0.2}, "output": {"price": 0.6}}},
+             "go": {"monthly_usage": null}},
+            {"id": "decides", "type": "decision",
+             "cost": {"text": {"input": {"price": 0.042}, "output": {"price": 0}}}},
+            {"id": "embeds", "type": "embedding"},
+            {"id": "bare-model", "type": "chat",
+             "cost": {"text": {"input": {"price": 0.1}, "output": {"price": 0.2}}}},
+        ]});
+        let models = opencode_chat_models(&list);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        // Featured first, then by id. Dropped: price 0, a null Go allowance, and the
+        // non-chat types. Kept: a model the pay-as-you-go list describes without a `go`
+        // object, and one with nothing but an id and a price.
+        assert_eq!(
+            ids,
+            [
+                "alpha-model",
+                "bare-model",
+                "pay-as-you-go-only",
+                "zeta-model"
+            ]
+        );
+
+        let zeta = &models[3];
+        assert_eq!(zeta.name, "Zeta");
+        assert_eq!(zeta.native_api, "chat-completions");
+        assert_eq!(
+            (zeta.context_limit, zeta.output_limit),
+            (Some(1_000_000), Some(131_072))
+        );
+        assert_eq!(
+            (zeta.input_price, zeta.output_price),
+            (Some(0.15), Some(0.6))
+        );
+        assert_eq!(zeta.peak_multiplier, Some(2.0));
+        assert_eq!(zeta.go_monthly_allowance, Some(100.0));
+        assert!(!zeta.trains_on_data && !zeta.limited_regions && !zeta.featured);
+
+        let alpha = &models[0];
+        assert!(alpha.featured && alpha.trains_on_data && alpha.limited_regions);
+        assert_eq!(alpha.peak_multiplier, None);
+
+        assert_eq!(models[2].go_monthly_allowance, None);
+        assert_eq!(
+            (models[1].native_api.as_str(), models[1].context_limit),
+            ("", None)
+        );
+
+        assert!(opencode_chat_models(&serde_json::json!({"object": "list"})).is_empty());
+        assert!(opencode_chat_models(&serde_json::Value::Null).is_empty());
+
+        // What the Admin Panel receives is camelCase, so the picker reads it directly.
+        let json = serde_json::to_value(&models).unwrap();
+        assert_eq!(json[0]["nativeApi"], "messages");
+        assert_eq!(json[3]["goMonthlyAllowance"].as_f64(), Some(100.0));
+        assert_eq!(json[3]["peakMultiplier"].as_f64(), Some(2.0));
+        assert_eq!(json[2]["goMonthlyAllowance"], serde_json::Value::Null);
+    }
+
+    /// Read off the wire, the way lumenbox's header test does it: a loopback endpoint
+    /// records one request and answers it with a plain Anthropic message.
+    #[tokio::test]
+    async fn test_llm_request_names_itself_and_carries_its_session() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut chunk).unwrap();
+                request.extend_from_slice(&chunk[..n]);
+                let head_end = request.windows(4).position(|w| w == b"\r\n\r\n");
+                if let Some(at) = head_end {
+                    let head = String::from_utf8_lossy(&request[..at]).to_string();
+                    let content_length: usize = head
+                        .lines()
+                        .find_map(|l| {
+                            let (name, value) = l.split_once(':')?;
+                            name.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if request.len() >= at + 4 + content_length {
+                        break;
+                    }
+                }
+                assert!(n > 0, "client closed before sending a whole request");
+            }
+            let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = String::from_utf8_lossy(&request[..head_end]).to_string();
+
+            let body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+            head
+        });
+
+        let config = LlmConfig {
+            api_key: Some("k-test".into()),
+            base_url: format!("http://{addr}"),
+            model: "m".into(),
+        };
+        let out = call_llm_anthropic_with_tokens(
+            &config,
+            "system",
+            &[serde_json::json!({"role": "user", "content": "hi"})],
+            8,
+            &model_session_id("article:episode-1"),
+        )
+        .await;
+        assert_eq!(out.unwrap(), "ok");
+
+        let head = server.join().unwrap();
+        let header = |name: &str| {
+            head.lines().find_map(|l| {
+                let (field, value) = l.split_once(':')?;
+                field
+                    .trim()
+                    .eq_ignore_ascii_case(name)
+                    .then(|| value.trim().to_string())
+            })
+        };
+        assert!(head.starts_with("POST /v1/messages HTTP/1.1"), "{head}");
+        assert_eq!(
+            header("user-agent").as_deref(),
+            Some(client_user_agent().as_str())
+        );
+        assert_eq!(
+            header("x-opencode-session").as_deref(),
+            Some(model_session_id("article:episode-1").as_str())
+        );
+        assert_eq!(header("x-api-key").as_deref(), Some("k-test"));
+    }
+
+    #[test]
+    #[ignore = "manual probe helper: runs the catalogue parser over a saved gateway model list"]
+    fn dump_opencode_catalog_for_manual_probe() {
+        let path = std::env::var("OPENCODE_MODELS_FILE").expect("OPENCODE_MODELS_FILE");
+        let list: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let models = opencode_chat_models(&list);
+        println!("{}", serde_json::to_string_pretty(&models).unwrap());
+        let offered = list["data"].as_array().map_or(0, |all| all.len());
+        println!(
+            "{path}: {offered} listed, {} offered to the Admin Panel",
+            models.len()
         );
     }
 }

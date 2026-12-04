@@ -31,6 +31,29 @@ interface SettingEntry {
   default: string;
 }
 
+interface LlmModelInfo {
+  id: string;
+  name: string;
+  nativeApi: string;
+  contextLimit: number | null;
+  outputLimit: number | null;
+  inputPrice: number | null;
+  outputPrice: number | null;
+  peakMultiplier: number | null;
+  goMonthlyAllowance: number | null;
+  trainsOnData: boolean;
+  limitedRegions: boolean;
+  featured: boolean;
+}
+
+/** `GET /api/admin/llm/models`: the chat models the saved base URL's OpenCode gateway offers. */
+interface LlmModelCatalog {
+  gateway: string;
+  plan: "go" | "pay-as-you-go";
+  baseUrlComplete: boolean;
+  models: LlmModelInfo[];
+}
+
 interface ApiTokenEntry {
   id: string;
   name: string;
@@ -43,7 +66,7 @@ interface ApiTokenEntry {
 }
 
 const SETTING_LABELS: Record<string, { label: string; hint: string }> = {
-  llm_model: { label: "LLM Model", hint: "模型名，保存后立即生效（下一次生成开始使用），无需重启" },
+  llm_model: { label: "LLM Model", hint: "模型名，保存后立即生效（下一次生成开始使用），无需重启；OpenCode 网关可在下方枚举后选择" },
   llm_base_url: { label: "LLM Base URL", hint: "Anthropic 兼容 API 地址；留空恢复部署默认" },
 };
 
@@ -54,6 +77,10 @@ export default function AdminPage() {
   const [settings, setSettings] = useState<Record<string, SettingEntry>>({});
   const [settingDrafts, setSettingDrafts] = useState<Record<string, string>>({});
   const [settingsSaving, setSettingsSaving] = useState(false);
+  const [llmCatalog, setLlmCatalog] = useState<LlmModelCatalog | null>(null);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [pickedModelId, setPickedModelId] = useState("");
   const [tokens, setTokens] = useState<ApiTokenEntry[]>([]);
   const [envTokenCount, setEnvTokenCount] = useState(0);
   const [newTokenName, setNewTokenName] = useState("");
@@ -134,6 +161,34 @@ export default function AdminPage() {
       setSettingsSaving(false);
     }
   };
+
+  // Enumerates the *saved* base URL, so the list only ever reflects what is in effect.
+  const loadLlmCatalog = async () => {
+    setCatalogLoading(true);
+    try {
+      const res = await fetch("/api/admin/llm/models", { credentials: "include" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setLlmCatalog(data as LlmModelCatalog);
+      setCatalogError(null);
+      setPickedModelId(settings.llm_model?.value ?? "");
+    } catch (e) {
+      setLlmCatalog(null);
+      setCatalogError(e instanceof Error ? e.message : "枚举失败");
+    } finally {
+      setCatalogLoading(false);
+    }
+  };
+
+  // Picking a model only fills the LLM Model draft; 保存设置 is still what makes it count.
+  const pickModel = (id: string) => {
+    setPickedModelId(id);
+    if (id) setSettingDrafts((prev) => ({ ...prev, llm_model: id }));
+  };
+
+  const pickedModel = llmCatalog?.models.find((m) => m.id === pickedModelId) ?? null;
+  const baseUrlDirty =
+    (settingDrafts.llm_base_url ?? "").trim() !== (settings.llm_base_url?.value ?? "");
 
   const createToken = async () => {
     if (!newTokenName.trim()) return;
@@ -327,6 +382,79 @@ export default function AdminPage() {
                 </div>
               );
             })}
+            {/* Model catalogue, enumerated from the saved base URL's OpenCode gateway */}
+            <div className="pt-3 border-t border-zinc-200 dark:border-zinc-800">
+              <div className="flex flex-wrap items-center gap-2 mb-2">
+                <label className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                  可用模型
+                </label>
+                <button
+                  onClick={loadLlmCatalog}
+                  disabled={catalogLoading}
+                  className="text-xs px-2.5 py-1 rounded-md border border-zinc-300 dark:border-zinc-700 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                  title="向当前生效的 LLM Base URL 所在的 OpenCode 网关拉取模型清单"
+                >
+                  {catalogLoading ? "枚举中…" : "从网关枚举"}
+                </button>
+                {llmCatalog && (
+                  <span className="text-xs text-zinc-400 font-mono break-all">
+                    {llmCatalog.plan === "go" ? "OpenCode Go" : "OpenCode 按量付费"} · {llmCatalog.gateway} ·{" "}
+                    {llmCatalog.models.length} 个聊天模型
+                  </span>
+                )}
+              </div>
+              {catalogError && (
+                <p className="text-xs text-red-600 dark:text-red-400 mb-1">{catalogError}</p>
+              )}
+              {llmCatalog && !llmCatalog.baseUrlComplete && (
+                <p className="text-xs text-amber-600 dark:text-amber-400 mb-1">
+                  Base URL 应以 /anthropic 结尾，否则生成请求打不到 Messages 端点。
+                </p>
+              )}
+              {llmCatalog && baseUrlDirty && (
+                <p className="text-xs text-zinc-400 mb-1">
+                  Base URL 有未保存的修改：清单按已保存的值枚举，保存后需要重新枚举。
+                </p>
+              )}
+              {llmCatalog && llmCatalog.models.length > 0 && (
+                <>
+                  <select
+                    value={pickedModelId}
+                    onChange={(e) => pickModel(e.target.value)}
+                    className="w-full px-3 py-2 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-sm font-mono focus:ring-2 focus:ring-blue-500 outline-none"
+                  >
+                    <option value="">— 选择一个模型，填入上方的 LLM Model —</option>
+                    {llmCatalog.models.map((m) => (
+                      <option key={m.id} value={m.id}>
+                        {m.id}
+                        {m.id === settings.llm_model?.value ? "（当前生效）" : ""}
+                        {` — ${m.name} · ${m.nativeApi || "?"}`}
+                      </option>
+                    ))}
+                  </select>
+                  {pickedModel && (
+                    <p className="text-xs text-zinc-400 mt-1 break-all">
+                      {[
+                        pickedModel.inputPrice != null &&
+                          `$${pickedModel.inputPrice} / $${pickedModel.outputPrice} 每百万 token（输入 / 输出）`,
+                        pickedModel.goMonthlyAllowance != null &&
+                          `Go 月额度 $${pickedModel.goMonthlyAllowance}`,
+                        pickedModel.peakMultiplier != null && `工作日高峰 ×${pickedModel.peakMultiplier}`,
+                        pickedModel.contextLimit != null &&
+                          `上下文 ${(pickedModel.contextLimit / 1_000_000).toFixed(1)}M`,
+                        pickedModel.trainsOnData && "会用请求数据训练",
+                        pickedModel.limitedRegions && "需先在 Console 放开区域",
+                      ]
+                        .filter(Boolean)
+                        .join(" · ")}
+                    </p>
+                  )}
+                </>
+              )}
+              {llmCatalog && llmCatalog.models.length === 0 && (
+                <p className="text-xs text-zinc-400">网关没有返回可用的聊天模型。</p>
+              )}
+            </div>
             <div className="flex gap-2 pt-1">
               <button
                 onClick={saveSettings}
