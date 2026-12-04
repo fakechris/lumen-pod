@@ -167,6 +167,33 @@ The shape is intentionally compatible with **lumen-cut**'s `Doc` (so you can pip
 - `paragraphs[].sentences[].words[].start` / `end` are **seconds** (float, not MM:SS).
 - `translations` is a 2-level `BTreeMap` keyed by language code → **sentence id** → translation text (`{"zh": {"s1": {"text": "…"}}}`). Non-Chinese sources generate `zh` by default — the full batching/salvage/alignment pipeline lives in `references/translation.md`. The key set must align 1:1 with every sentence id or the translation is not written at all (never publish a half translation).
 
+## YouTube auto-generated subs (`json3`)
+
+`yt-dlp --write-auto-subs --sub-format "json3/vtt/srt"` stores YouTube's ASR captions as `<ID>.<lang>.json3`. Shape, abridged:
+
+```json
+{"events": [
+  {"tStartMs": 13530, "dDurationMs": 3000,
+   "segs": [{"utf8": "I'm Peter from"}, {"utf8": "\n"}, {"utf8": "Sweden and today"}, {"utf8": "\n"}, {"utf8": "we're going to talk about"}]},
+  {"tStartMs": 18660, "dDurationMs": 3270,
+   "segs": [{"utf8": "Sweden and today"}, {"utf8": "\n"}, {"utf8": "we're going to talk about"}, {"utf8": "\n"}, {"utf8": "large language models"}]}
+]}
+```
+
+Auto-captions are **rolling windows**: each event re-displays the last two or three lines, so its text repeats what earlier events already showed and its `dDurationMs` runs into the events that follow. Parse them as follows:
+
+1. **Text — keep only the new line.** An event's newly spoken text is its **last** `segs[]` entry; the entries before it repeat earlier lines and the `"\n"` entries are separators. Drop events that are only `"\n"` and events whose new line repeats the previous event's.
+2. **Timing — anchor on the event start only.** Ignore `dDurationMs`. One sentence per new line: `start` = `tStartMs / 1000`; a sentence's `end` is the next sentence's `start`, and the last sentence's `end` is `source.duration`. Two kept lines sharing a start are joined into one sentence (a sentence needs `start < end`).
+3. **Words — interpolate evenly** across the sentence span, anchoring the last word at the sentence end.
+4. **Trailing events** — drop events that start at or after `source.duration` (auto-captions often run on into the end card or an ad).
+5. **Validate** with the G3 word-timestamp check (`references/quality-gates.md`) before anything else reads the transcript.
+
+Because the last sentence's `end` is pinned to `source.duration`, G3's coverage test cannot use `max(sentence.end)` on this path — it would always read 100%. Judge coverage by the **last kept cue's start** instead (deviating more than 10% from `source.duration` → investigate whether the captions were cut short and fall back to the ASR path if they were).
+
+Cutting sentences by event start + duration fails that check on every long video: consecutive windows overlap, so sentence N ends after sentence N+1 has begun and the flattened word times stop being monotonic (2026-11-22: 1,253 and 3,417 violations on two runs; 0 after switching to this method).
+
+Human-timed (manual) subtitles are not rolling: their cues do not repeat and their durations are real, so there one sentence per cue with the cue's own start and end is correct. VTT/SRT written for the same auto-captions carries the same rolling structure — keep each cue's last line and anchor on its start.
+
 ## Official transcript formats (`podcast:transcript`)
 
 Podcasting 2.0 feeds advertise official transcripts per `<item>` as `<podcast:transcript url="..." type="..." rel="captions|captions_verified"/>`. Three formats appear in the wild — all convert to the shape above with **one sentence per cue, one Word per cue** (the Word carries the cue's start/end so sentence timing stays exact):
@@ -323,7 +350,20 @@ Both camelCase and snake_case are accepted. Example: setting audio path after up
 {"source": {"audioPath": "/audio/<episode_id>.mp3", "url": "https://...", "title": "...", "...": "..."}}
 ```
 
-(yes, you have to re-send the full `source` block — partial nested updates are not supported)
+(yes, you have to re-send the full `source` block — partial nested updates are not supported; `transcript` is replaced the same way)
+
+## REST equivalents for the MCP tools
+
+For runtimes that cannot host the MCP server. Same `Authorization: Bearer $LUMEN_POD_API_TOKEN`; send a browser-like `User-Agent` (curl's default passes — Cloudflare answers `Python-urllib` with 403 / error 1010).
+
+| MCP tool | REST |
+|---|---|
+| `pod_exists(url, guid?, sha1?)` | `GET /api/episodes/lookup?url=<encoded>&guid=<guid>&sha1=<sha1>` → `200` with the existing episode, `404` when it is new |
+| `pod_publish(episode_json)` | `POST /api/episodes` with the Episode JSON → `201 {"id": "…"}`. **No server-side duplicate check** (run Step 0) and a **~2 MB body limit** (run the size check in SKILL.md Step 6) |
+| `pod_get(id)` | `GET /api/episodes/<id>` |
+| `pod_list` | `GET /api/episodes?limit=100&offset=<n>` — the default limit is 20, the maximum 100 |
+| `pod_update(id, updates_json)` | `PATCH /api/episodes/<id>` with the same partial JSON |
+| `pod_search(query)` | `GET /api/search?q=<query>&limit=N` |
 
 ## REST: raw audio upload
 
@@ -350,7 +390,7 @@ The server then `PATCH`-es the episode so `source.audioPath = "/audio/<id>.mp3"`
 | `GET /api/episodes/<id>` | full episode (Bearer) |
 | `PATCH /api/episodes/<id>` | update fields (Bearer, must be owner/admin) |
 | `DELETE /api/episodes/<id>` | delete (Bearer, admin) |
-| `GET /api/episodes/lookup?url=<url>` | find episode by source URL (Bearer) |
+| `GET /api/episodes/lookup?url=<url>&guid=<guid>&sha1=<sha1>` | find episode by source URL or content key (Bearer) — see "REST equivalents" above |
 | `GET /api/search?q=<query>&limit=N` | full-text search across transcripts (Bearer) |
 | `GET /api/me` | current viewer info (Bearer) |
 | `POST /api/episodes/<id>/chat` | per-episode AI chat (Bearer) |
