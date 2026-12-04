@@ -495,6 +495,42 @@ fn model_session_id(conversation: &str) -> String {
     auth::sha256_hex(&format!("lumen-pod-model-session-v1\n{conversation}"))[..32].to_string()
 }
 
+/// A request that could not be sent, with its causes. reqwest's own message stops at
+/// `error sending request`, which does not say whether it was DNS, a refused connection,
+/// TLS or a proxy — the first things to tell apart when a gateway does not answer.
+fn request_error(e: &reqwest::Error) -> String {
+    let mut message = e.to_string();
+    let mut cause = std::error::Error::source(e);
+    while let Some(c) = cause {
+        message.push_str("：");
+        message.push_str(&c.to_string());
+        cause = c.source();
+    }
+    message
+}
+
+/// What the gateway said when it refused, in its own words when it put them in a JSON
+/// message; the body as it is when it did not.
+fn gateway_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    let message = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            [
+                v["error"]["message"].as_str(),
+                v["message"].as_str(),
+                v["error"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|m| !m.trim().is_empty())
+            .map(str::to_string)
+        });
+    match message {
+        Some(m) => format!("OpenCode 网关返回 {status}：{m}"),
+        None => format!("OpenCode 网关返回 {status}：{}", truncate_chars(body, 300)),
+    }
+}
+
 /// Call LLM using the Anthropic Messages API format with `stream: true` and an explicit `max_tokens` budget.
 /// Uses per-chunk idle timeout (`LLM_STREAM_CHUNK_IDLE_TIMEOUT_SECS`) so 2-4 hour podcast generations
 /// taking 10-25 minutes are never cut off as long as SSE chunks continue to arrive.
@@ -559,7 +595,7 @@ async fn call_llm_anthropic_with_tokens(
             let body = String::from_utf8_lossy(&raw_bytes);
             extract_llm_text_from_sse_or_json(&body)
         }
-        Err(e) => Err(format!("Failed to call LLM: {e}")),
+        Err(e) => Err(format!("Failed to call LLM: {}", request_error(&e))),
     }
 }
 
@@ -1637,15 +1673,12 @@ async fn list_admin_llm_models(
     }
     let response = match request.send().await {
         Ok(r) => r,
-        Err(e) => return err_502(format!("无法连接 OpenCode 网关：{e}")),
+        Err(e) => return err_502(format!("无法连接 OpenCode 网关：{}", request_error(&e))),
     };
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
-        return err_502(format!(
-            "OpenCode 网关返回 {status}：{}",
-            truncate_chars(&body, 300)
-        ));
+        return err_502(gateway_error_message(status, &body));
     }
     let list: serde_json::Value = match response.json().await {
         Ok(v) => v,
@@ -4663,6 +4696,59 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         assert_eq!(a.len(), 32);
         assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!a.contains("episode"));
+    }
+
+    /// A request nobody answers names the cause, not only `error sending request`.
+    #[tokio::test]
+    async fn test_request_error_names_the_cause() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        // Straight to the closed port: a developer machine's system proxy would answer
+        // for it with an error page of its own, and a response is not a failed request.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        let err = client
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .err()
+            .unwrap();
+        let message = request_error(&err);
+        assert!(message.starts_with(&err.to_string()), "{message}");
+        assert!(message.contains("refused"), "{message}");
+    }
+
+    #[test]
+    fn test_gateway_error_message_quotes_the_gateway() {
+        let unauthorized = reqwest::StatusCode::UNAUTHORIZED;
+        let refused = r#"{"error":{"type":"authentication_error","message":"Invalid credential"}}"#;
+        assert_eq!(
+            gateway_error_message(unauthorized, refused),
+            "OpenCode 网关返回 401 Unauthorized：Invalid credential"
+        );
+        assert_eq!(
+            gateway_error_message(unauthorized, r#"{"message":"nope"}"#),
+            "OpenCode 网关返回 401 Unauthorized：nope"
+        );
+        assert_eq!(
+            gateway_error_message(unauthorized, r#"{"error":"nope"}"#),
+            "OpenCode 网关返回 401 Unauthorized：nope"
+        );
+        // Nothing to quote: the body as it is, cut like any long one.
+        let html =
+            gateway_error_message(reqwest::StatusCode::BAD_GATEWAY, "<html>bad gateway</html>");
+        assert_eq!(
+            html,
+            "OpenCode 网关返回 502 Bad Gateway：<html>bad gateway</html>"
+        );
+        let bare = gateway_error_message(unauthorized, r#"{"object":"list"}"#);
+        assert_eq!(
+            bare,
+            r#"OpenCode 网关返回 401 Unauthorized：{"object":"list"}"#
+        );
+        let empty = gateway_error_message(unauthorized, "");
+        assert_eq!(empty, "OpenCode 网关返回 401 Unauthorized：");
     }
 
     #[test]
