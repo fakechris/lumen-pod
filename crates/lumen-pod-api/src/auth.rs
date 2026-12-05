@@ -379,12 +379,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// LLM config of the active profile: its base URL, model and the key its environment
-    /// variable holds (`llm_active_profile`; INV-2725). The settings of INV-1295 —
+    /// LLM config of the active profile: its base URL, model and key (`llm_active_profile`;
+    /// INV-2725). The key is the value of the profile's variable — saved from the Admin
+    /// Panel first, the environment after (INV-2736). The settings of INV-1295 —
     /// `llm_model`, `llm_base_url` — are no longer read; the deployment's `LLM_*`
     /// variables stand in only while no profile is on record or the settings cannot be read.
     pub async fn effective_llm(&self) -> crate::LlmConfig {
-        crate::resolve_effective_llm(&self.store, &self.llm).await
+        crate::resolve_effective_llm(&self.store, &self.llm, &self.auth.jwt_secret).await
     }
 }
 

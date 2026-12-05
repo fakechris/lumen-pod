@@ -17,6 +17,16 @@ pub struct EpisodeListQuery {
     pub sort: Option<String>,
 }
 
+/// An LLM key value saved from the Admin Panel, as the store keeps it: the api seals the
+/// value before it gets here, and only the last four characters stay in the clear, as a hint.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlmKeyValue {
+    /// The variable the value stands in for, e.g. `LLM_API_KEY_OPENCODE`.
+    pub name: String,
+    pub sealed: String,
+    pub last_four: String,
+}
+
 /// Runtime bind value for dynamically-built card queries (all binds are text).
 enum BindVal {
     S(String),
@@ -1596,6 +1606,47 @@ impl Store {
         Ok(())
     }
 
+    // ---- LLM key values (saved from the Admin Panel; sealed before they get here) ----
+
+    /// Every saved key value, by the variable it stands in for.
+    pub async fn get_llm_key_values(&self) -> PodResult<Vec<LlmKeyValue>> {
+        let rows = sqlx::query("SELECT name, sealed, last_four FROM llm_key_values")
+            .fetch_all(&self.pool)
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| LlmKeyValue {
+                name: r.get("name"),
+                sealed: r.get("sealed"),
+                last_four: r.get("last_four"),
+            })
+            .collect())
+    }
+
+    /// Saves the value for `name`, replacing what was saved for it before.
+    pub async fn set_llm_key_value(&self, value: &LlmKeyValue) -> PodResult<()> {
+        sqlx::query(
+            "INSERT INTO llm_key_values (name, sealed, last_four, updated_at) VALUES ($1, $2, $3, now())
+             ON CONFLICT (name) DO UPDATE
+             SET sealed = EXCLUDED.sealed, last_four = EXCLUDED.last_four, updated_at = now()",
+        )
+        .bind(&value.name)
+        .bind(&value.sealed)
+        .bind(&value.last_four)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Forgets the value saved for `name`; the variable then reads from the environment again.
+    pub async fn delete_llm_key_value(&self, name: &str) -> PodResult<()> {
+        sqlx::query("DELETE FROM llm_key_values WHERE name = $1")
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     // ---- Issued API tokens ----
 
     pub async fn get_api_token_by_hash(&self, token_hash: &str) -> PodResult<Option<ApiToken>> {
@@ -2321,6 +2372,37 @@ mod tests {
         // Delete resets to "no override".
         store.delete_setting("llm_model").await.unwrap();
         assert_eq!(store.get_setting("llm_model").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn llm_key_values_roundtrip_and_stand_alone() {
+        let store = test_store().await;
+        assert!(store.get_llm_key_values().await.unwrap().is_empty());
+
+        let saved = |name: &str, sealed: &str, last_four: &str| LlmKeyValue {
+            name: name.into(),
+            sealed: sealed.into(),
+            last_four: last_four.into(),
+        };
+        store.set_llm_key_value(&saved("LLM_API_KEY_OPENCODE", "v1:sealed-one", "····7890")).await.unwrap();
+        // Saving again replaces.
+        store.set_llm_key_value(&saved("LLM_API_KEY_OPENCODE", "v1:sealed-two", "····5678")).await.unwrap();
+        store.set_llm_key_value(&saved("LLM_API_KEY", "v1:sealed-three", "")).await.unwrap();
+        let mut rows = store.get_llm_key_values().await.unwrap();
+        rows.sort_by(|a, b| a.name.cmp(&b.name));
+        assert_eq!(
+            rows,
+            [saved("LLM_API_KEY", "v1:sealed-three", ""), saved("LLM_API_KEY_OPENCODE", "v1:sealed-two", "····5678")]
+        );
+
+        // Each variable stands alone, and forgetting one twice is harmless.
+        store.delete_llm_key_value("LLM_API_KEY_OPENCODE").await.unwrap();
+        store.delete_llm_key_value("LLM_API_KEY_OPENCODE").await.unwrap();
+        let names: Vec<String> = store.get_llm_key_values().await.unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["LLM_API_KEY"]);
+
+        // None of it sits in `settings`, which is read whole.
+        assert!(store.get_settings().await.unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 mod auth;
+mod llm_keys;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -16,8 +17,10 @@ use tower_http::compression::CompressionLayer;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::trace::TraceLayer;
 
+use llm_keys::{KeySources, ProfileKey, DEFAULT_KEY_ENV, is_allowed_key_env, normalized_key_env};
+
 use auth::AppState;
-use lumen_pod_core::store::Store;
+use lumen_pod_core::store::{LlmKeyValue, Store};
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -118,13 +121,14 @@ async fn run_server(database_url: &str) {
             "LLM settings could not be migrated; generation uses the deployment's LLM_* variables until it can"
         ),
     }
-    let llm_effective = resolve_effective_llm(&store, &llm_config).await;
+    let llm_effective = resolve_effective_llm(&store, &llm_config, &auth_config.jwt_secret).await;
     tracing::info!(
         profile = %llm_effective.profile,
         model = %llm_effective.model,
         base = %llm_effective.base_url,
         key_env = %llm_effective.key_env,
         key_set = llm_effective.api_key.is_some(),
+        key_unreadable = llm_effective.key_unreadable,
         "LLM configuration"
     );
 
@@ -261,6 +265,11 @@ async fn run_server(database_url: &str) {
         )
         .route("/api/admin/llm/profiles/{id}/activate", axum::routing::post(activate_llm_profile))
         .route("/api/admin/llm/profiles/{id}/model", axum::routing::patch(set_llm_profile_model))
+        .route(
+            "/api/admin/llm/profiles/{id}/key",
+            axum::routing::patch(set_llm_profile_key).delete(clear_llm_profile_key),
+        )
+        .route("/api/admin/llm/profiles/{id}/verify", axum::routing::post(verify_llm_profile_key))
         .route("/api/admin/llm/models", get(list_admin_llm_models))
         .route(
             "/api/admin/tokens",
@@ -346,13 +355,14 @@ fn epoch_ms() -> u64 {
 
 const DEFAULT_LLM_BASE_URL: &str = "https://api.minimaxi.com/anthropic";
 const DEFAULT_LLM_MODEL: &str = "MiniMax-M3.1-Flash-Preview";
-/// The variable a profile reads its key from unless it names another one.
-pub const DEFAULT_KEY_ENV: &str = "LLM_API_KEY";
 
 #[derive(Clone, PartialEq)]
 pub struct LlmConfig {
     pub api_key: Option<String>,
-    /// The environment variable `api_key` came from: what an error names when it is unset.
+    /// A value is saved for `key_env` but cannot be opened (`JWT_SECRET` changed since):
+    /// there is no key then, and the error says why.
+    pub key_unreadable: bool,
+    /// The variable `api_key` came from: what an error names when it is unset.
     pub key_env: String,
     /// The profile in effect, for logs and errors.
     pub profile: String,
@@ -365,6 +375,7 @@ impl std::fmt::Debug for LlmConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LlmConfig")
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("key_unreadable", &self.key_unreadable)
             .field("key_env", &self.key_env)
             .field("profile", &self.profile)
             .field("base_url", &self.base_url)
@@ -378,11 +389,12 @@ impl LlmConfig {
     /// first start folds into one profile.
     fn from_env() -> Self {
         Self {
-            api_key: key_from(DEFAULT_KEY_ENV, &process_env),
+            key_unreadable: false,
             key_env: DEFAULT_KEY_ENV.into(),
             profile: DEPLOYMENT_PROFILE_NAME.into(),
             base_url: std::env::var("LLM_BASE_URL").unwrap_or_else(|_| DEFAULT_LLM_BASE_URL.into()),
             model: std::env::var("LLM_MODEL").unwrap_or_else(|_| DEFAULT_LLM_MODEL.into()),
+            api_key: KeySources::new(&process_env).get(DEFAULT_KEY_ENV).value().map(str::to_string),
         }
     }
 }
@@ -390,11 +402,13 @@ impl LlmConfig {
 // ---- LLM profiles: several retained configurations, one of them active (INV-2725) ----
 //
 // A profile is an Anthropic-compatible endpoint, the model to ask there and the *name* of
-// the environment variable holding the key. Three are defined in code; the Admin Panel can
-// add more, which live in `llm_custom_profiles`. The active one is on record in
+// the variable holding the key. Three are defined in code; the Admin Panel can add more,
+// which live in `llm_custom_profiles`. The active one is on record in
 // `llm_active_profile`, and a profile's model can be overridden under `llm_model_for:<id>`.
-// A key is never stored: a profile names a variable, and only `LLM_API_KEY` or one named
-// after it, so no other secret can be talked into a request.
+// The key itself is the value of that variable — in the environment, or saved from the
+// Admin Panel and sealed in `llm_key_values` (INV-2736, see `llm_keys`). Only `LLM_API_KEY`
+// or a variable named after it may be read or replaced, so no other secret can be talked
+// into a request.
 
 pub const SETTING_ACTIVE_PROFILE: &str = "llm_active_profile";
 pub const SETTING_CUSTOM_PROFILES: &str = "llm_custom_profiles";
@@ -438,9 +452,16 @@ pub struct LlmProfileView {
     pub default_model: String,
     /// Never empty: the profile's variable, or `LLM_API_KEY`.
     pub key_env: String,
+    /// `"saved"`, `"env"` or `"none"`: where the key comes from.
+    pub key_source: &'static str,
+    /// A key is on hand: saved from the panel, or in the environment.
+    pub key_set: bool,
+    /// A value is saved for the variable but cannot be opened.
+    pub key_unreadable: bool,
+    /// `····abcd` when a value is saved, opened or not. The key itself is never listed.
+    pub saved_key_hint: Option<String>,
     pub builtin: bool,
     pub active: bool,
-    pub key_set: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -456,39 +477,8 @@ impl LlmProfileSet {
     }
 }
 
-/// The environment as profile code reads it. Tests pass a map of their own.
-pub type EnvLookup<'a> = &'a (dyn Fn(&str) -> Option<String> + 'a);
-
 fn process_env(name: &str) -> Option<String> {
     std::env::var(name).ok()
-}
-
-/// Whether a profile may read its key from this variable: `LLM_API_KEY` itself, or one
-/// named after it. Anything else — `JWT_SECRET`, `GOOGLE_CLIENT_SECRET` — is refused, so
-/// that a profile can never send another secret to an endpoint.
-fn is_allowed_key_env(name: &str) -> bool {
-    name == DEFAULT_KEY_ENV
-        || name.strip_prefix("LLM_API_KEY_").is_some_and(|suffix| {
-            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-}
-
-/// The key a profile's variable holds. None when the variable is unset, empty, or not one
-/// a profile may name: no other key stands in for it.
-fn key_from(key_env: &str, env: EnvLookup<'_>) -> Option<String> {
-    if !is_allowed_key_env(key_env) {
-        return None;
-    }
-    env(key_env).map(|k| k.trim().to_string()).filter(|k| !k.is_empty())
-}
-
-/// The variable a profile reads: the one it names, or `LLM_API_KEY` when it names none.
-fn normalized_key_env(key_env: &str) -> String {
-    if key_env.trim().is_empty() {
-        DEFAULT_KEY_ENV.into()
-    } else {
-        key_env.trim().to_string()
-    }
 }
 
 /// The presets, defined here the way lumenbox defines its providers. They can be
@@ -553,7 +543,7 @@ fn profile_view(
     builtin: bool,
     active_id: &str,
     settings: &std::collections::HashMap<String, String>,
-    env: EnvLookup<'_>,
+    keys: &KeySources<'_>,
 ) -> LlmProfileView {
     let LlmProfile { id, name, base_url, model, key_env } = normalized_profile(profile);
     let active = id == active_id;
@@ -563,8 +553,12 @@ fn profile_view(
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
         .unwrap_or(model);
+    let key = keys.get(&key_env);
     LlmProfileView {
-        key_set: key_from(&key_env, env).is_some(),
+        key_set: key.value().is_some(),
+        key_unreadable: key == ProfileKey::Unreadable,
+        key_source: key.source(),
+        saved_key_hint: keys.saved_hint(&key_env),
         id,
         name,
         base_url,
@@ -576,12 +570,12 @@ fn profile_view(
     }
 }
 
-/// Every profile resolved against the stored settings: the presets, then the admin's, each
-/// with the model it asks and whether its key is on hand. `active_id` is what is on
-/// record; it may name nothing, in which case `active()` is None and callers fall back.
+/// Every profile resolved against the store: the presets, then the admin's, each with the
+/// model it asks and where its key comes from. `active_id` is what is on record; it may
+/// name nothing, in which case `active()` is None and callers fall back.
 pub fn llm_profiles_from_settings(
     settings: &std::collections::HashMap<String, String>,
-    env: EnvLookup<'_>,
+    keys: &KeySources<'_>,
 ) -> LlmProfileSet {
     let active_id = settings
         .get(SETTING_ACTIVE_PROFILE)
@@ -590,45 +584,64 @@ pub fn llm_profiles_from_settings(
     let builtin = builtin_profiles();
     let profiles = builtin
         .into_iter()
-        .map(|p| profile_view(p, true, &active_id, settings, env))
+        .map(|p| profile_view(p, true, &active_id, settings, keys))
         .chain(
             custom_profiles_from(settings)
                 .into_iter()
-                .map(|p| profile_view(p, false, &active_id, settings, env)),
+                .map(|p| profile_view(p, false, &active_id, settings, keys)),
         )
         .collect();
     LlmProfileSet { active_id, profiles }
 }
 
-/// The config the next generation uses: the active profile's endpoint, model and key. With
-/// no active profile on record — the migration has not run, or names one that is gone —
-/// it is the deployment's own `LLM_*` variables, as before there were profiles.
-pub fn config_for_profile(set: &LlmProfileSet, deployment: &LlmConfig, env: EnvLookup<'_>) -> LlmConfig {
-    match set.active() {
-        Some(p) => LlmConfig {
-            api_key: key_from(&p.key_env, env),
-            key_env: p.key_env.clone(),
-            profile: p.name.clone(),
-            base_url: p.base_url.clone(),
-            model: p.model.clone(),
-        },
-        None => deployment.clone(),
+/// The config the next generation uses: the active profile's endpoint, model and key —
+/// saved from the panel first, the environment after. With no active profile on record —
+/// the migration has not run, or names one that is gone — it is the deployment's own
+/// `LLM_*` variables, as before there were profiles, under the same rule for the key.
+pub fn config_for_profile(set: &LlmProfileSet, deployment: &LlmConfig, keys: &KeySources<'_>) -> LlmConfig {
+    let Some(p) = set.active() else {
+        let mut config = deployment.clone();
+        let key = keys.get(&config.key_env);
+        config.api_key = key.value().map(str::to_string);
+        config.key_unreadable = key == ProfileKey::Unreadable;
+        return config;
+    };
+    let key = keys.get(&p.key_env);
+    LlmConfig {
+        api_key: key.value().map(str::to_string),
+        key_unreadable: key == ProfileKey::Unreadable,
+        key_env: p.key_env.clone(),
+        profile: p.name.clone(),
+        base_url: p.base_url.clone(),
+        model: p.model.clone(),
     }
+}
+
+/// The saved key values, opened. One that cannot be opened stays on record as unreadable,
+/// so the panel can ask for it again.
+async fn read_key_sources(store: &Store, jwt_secret: &str) -> lumen_pod_core::error::PodResult<KeySources<'static>> {
+    let key = llm_keys::SealingKey::derive(jwt_secret);
+    let rows = store.get_llm_key_values().await?;
+    Ok(KeySources::open_all(rows, &process_env, &key))
 }
 
 /// `config_for_profile` as read from the store: what the next generation uses. When the
 /// settings cannot be read, the deployment's own variables stand in, as before there were
-/// profiles.
-pub async fn resolve_effective_llm(store: &Store, deployment: &LlmConfig) -> LlmConfig {
-    match store.get_settings().await {
-        Ok(settings) => {
-            config_for_profile(&llm_profiles_from_settings(&settings, &process_env), deployment, &process_env)
-        }
+/// profiles; when the saved keys cannot be, a warning is logged and the environment alone
+/// is used, so that generation still runs.
+pub async fn resolve_effective_llm(store: &Store, deployment: &LlmConfig, jwt_secret: &str) -> LlmConfig {
+    let settings = match store.get_settings().await {
+        Ok(settings) => settings,
         Err(e) => {
             tracing::warn!(error = %e, "LLM profiles unreadable; using the deployment's LLM_* variables");
-            deployment.clone()
+            return deployment.clone();
         }
-    }
+    };
+    let keys = read_key_sources(store, jwt_secret).await.unwrap_or_else(|e| {
+        tracing::warn!(error = %e, "saved LLM keys unreadable; using the environment");
+        KeySources::new(&process_env)
+    });
+    config_for_profile(&llm_profiles_from_settings(&settings, &keys), deployment, &keys)
 }
 
 // The migration of INV-1295's keys, split from writing it so its cases are plain tests.
@@ -945,26 +958,42 @@ fn request_error(e: &reqwest::Error) -> String {
     message
 }
 
-/// What the gateway said when it refused, in its own words when it put them in a JSON
-/// message; the body as it is when it did not.
-fn gateway_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    let message = serde_json::from_str::<serde_json::Value>(body)
+/// What a refusing endpoint said, in its own words when it put them in a JSON message.
+fn quoted_error(body: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(body)
         .ok()
         .and_then(|v| {
-            [
-                v["error"]["message"].as_str(),
-                v["message"].as_str(),
-                v["error"].as_str(),
-            ]
-            .into_iter()
-            .flatten()
-            .find(|m| !m.trim().is_empty())
-            .map(str::to_string)
-        });
-    match message {
-        Some(m) => format!("OpenCode 网关返回 {status}：{m}"),
-        None => format!("OpenCode 网关返回 {status}：{}", truncate_chars(body, 300)),
-    }
+            [v["error"]["message"].as_str(), v["message"].as_str(), v["error"].as_str()]
+                .into_iter()
+                .flatten()
+                .find(|m| !m.trim().is_empty())
+                .map(str::to_string)
+        })
+}
+
+/// `quoted_error` for the model catalogue; the body as it is when the gateway said nothing.
+fn gateway_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    let message = quoted_error(body).unwrap_or_else(|| truncate_chars(body, 300));
+    format!("OpenCode 网关返回 {status}：{message}")
+}
+
+/// A Messages API request as pod sends it, key and all. Generation and the panel's key
+/// check share it, so the check sees exactly what a real call would.
+fn anthropic_messages_request(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: &str,
+    session: &str,
+    body: serde_json::Value,
+) -> reqwest::RequestBuilder {
+    client
+        .post(format!("{base_url}/v1/messages"))
+        .header("x-api-key", api_key)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("user-agent", client_user_agent())
+        .header("x-opencode-session", session)
+        .json(&body)
 }
 
 /// Call LLM using the Anthropic Messages API format with `stream: true` and an explicit `max_tokens` budget.
@@ -977,11 +1006,17 @@ async fn call_llm_anthropic_with_tokens(
     max_tokens: u32,
     session: &str,
 ) -> Result<String, String> {
-    let api_key = match &config.api_key {
-        Some(k) => k,
-        None => {
+    let api_key = match (&config.api_key, config.key_unreadable) {
+        (Some(k), _) => k.clone(),
+        (None, true) => {
             return Err(format!(
-                "LLM key 未设置：配置「{}」从环境变量 {} 读取 key，请设置该变量后重启服务",
+                "后台保存的 LLM key 无法解密：配置「{}」的 {} 需要重新填写（JWT_SECRET 变更过）",
+                config.profile, config.key_env
+            ))
+        }
+        (None, false) => {
+            return Err(format!(
+                "LLM key 未设置：配置「{}」从 {} 读取 key，请在后台填写，或设置该环境变量后重启服务",
                 config.profile, config.key_env
             ))
         }
@@ -994,22 +1029,21 @@ async fn call_llm_anthropic_with_tokens(
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let response = client
-        .post(format!("{}/v1/messages", config.base_url))
-        .header("x-api-key", api_key.as_str())
-        .header("anthropic-version", "2023-06-01")
-        .header("content-type", "application/json")
-        .header("user-agent", client_user_agent())
-        .header("x-opencode-session", session)
-        .json(&serde_json::json!({
+    let response = anthropic_messages_request(
+        &client,
+        &config.base_url,
+        &api_key,
+        session,
+        serde_json::json!({
             "model": config.model,
             "max_tokens": max_tokens,
             "stream": true,
             "system": system,
             "messages": messages,
-        }))
-        .send()
-        .await;
+        }),
+    )
+    .send()
+    .await;
 
     match response {
         Ok(mut res) => {
@@ -2038,7 +2072,7 @@ fn validate_profile(profile: &LlmProfile) -> Result<(), String> {
 
 /// `http(s)://host[:port][/path]` and nothing else. pod appends `/v1/messages`, so a query
 /// or fragment has no place; and the URL is stored and shown, so it carries no account: a
-/// key belongs in an environment variable.
+/// key goes in the profile's key field, or in the variable it names.
 fn validate_base_url(url: &str) -> Result<(), String> {
     let shape = "Base URL 需形如 https://主机[:端口]/路径，pod 会在后面接 /v1/messages";
     let parsed = reqwest::Url::parse(url.trim()).map_err(|_| shape.to_string())?;
@@ -2046,7 +2080,7 @@ fn validate_base_url(url: &str) -> Result<(), String> {
         return Err(shape.to_string());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("Base URL 不能带账号或 key：key 只放在环境变量里".into());
+        return Err("Base URL 不能带账号或 key".into());
     }
     if parsed.query().is_some() || parsed.fragment().is_some() || url.trim().chars().any(char::is_whitespace) {
         return Err(shape.to_string());
@@ -2068,10 +2102,18 @@ async fn stored_settings(state: &AppState) -> Result<std::collections::HashMap<S
     state.store.get_settings().await.map_err(err_500)
 }
 
-/// The profiles as on record right now; a read failure answers 500.
-async fn current_llm_profiles(state: &AppState) -> Result<LlmProfileSet, axum::response::Response> {
+/// The profiles as on record right now, with the keys they read; a read failure answers 500.
+struct ProfilesOnRecord {
+    settings: std::collections::HashMap<String, String>,
+    set: LlmProfileSet,
+    keys: KeySources<'static>,
+}
+
+async fn current_llm_profiles(state: &AppState) -> Result<ProfilesOnRecord, axum::response::Response> {
     let settings = stored_settings(state).await?;
-    Ok(llm_profiles_from_settings(&settings, &process_env))
+    let keys = read_key_sources(&state.store, &state.auth.jwt_secret).await.map_err(err_500)?;
+    let set = llm_profiles_from_settings(&settings, &keys);
+    Ok(ProfilesOnRecord { settings, set, keys })
 }
 
 async fn save_custom_profiles(store: &Store, customs: &[LlmProfile]) -> Result<(), axum::response::Response> {
@@ -2079,30 +2121,32 @@ async fn save_custom_profiles(store: &Store, customs: &[LlmProfile]) -> Result<(
     store.set_setting(SETTING_CUSTOM_PROFILES, &json).await.map_err(err_500)
 }
 
-/// The profile list as every profile endpoint answers, so each write returns what the
-/// Admin Panel renders next. `effective` is what the next generation will use: the active
-/// profile, or the deployment's own variables while none is on record.
+/// What every profile endpoint answers: the list, and what the next generation will use —
+/// the active profile, or the deployment's own variables while none is on record. A key
+/// appears as where it comes from and its last four characters, never as its value.
+fn profiles_payload(set: &LlmProfileSet, effective: &LlmConfig, keys: &KeySources<'_>) -> serde_json::Value {
+    serde_json::json!({
+        "activeProfileId": set.active_id,
+        "profiles": set.profiles,
+        "effective": {
+            "profile": effective.profile,
+            "baseUrl": effective.base_url,
+            "model": effective.model,
+            "keyEnv": effective.key_env,
+            "keySet": effective.api_key.is_some(),
+            "keySource": keys.get(&effective.key_env).source(),
+            "keyUnreadable": effective.key_unreadable,
+        },
+    })
+}
+
 async fn llm_profiles_payload(state: &AppState) -> axum::response::Response {
-    let set = match current_llm_profiles(state).await {
-        Ok(set) => set,
+    let ProfilesOnRecord { settings: _, set, keys } = match current_llm_profiles(state).await {
+        Ok(on_record) => on_record,
         Err(response) => return response,
     };
-    let effective = config_for_profile(&set, &state.llm, &process_env);
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "activeProfileId": set.active_id,
-            "profiles": set.profiles,
-            "effective": {
-                "profile": effective.profile,
-                "baseUrl": effective.base_url,
-                "model": effective.model,
-                "keyEnv": effective.key_env,
-                "keySet": effective.api_key.is_some(),
-            },
-        })),
-    )
-        .into_response()
+    let effective = config_for_profile(&set, &state.llm, &keys);
+    (StatusCode::OK, Json(profiles_payload(&set, &effective, &keys))).into_response()
 }
 
 async fn list_llm_profiles(State(state): State<AppState>, headers: axum::http::HeaderMap) -> impl IntoResponse {
@@ -2120,8 +2164,8 @@ async fn activate_llm_profile(
     if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
         return e;
     }
-    let set = match current_llm_profiles(&state).await {
-        Ok(set) => set,
+    let ProfilesOnRecord { set, .. } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
         Err(response) => return response,
     };
     let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
@@ -2154,8 +2198,8 @@ async fn set_llm_profile_model(
     if model.chars().count() > MAX_MODEL_CHARS {
         return err_400(format!("模型名最多 {MAX_MODEL_CHARS} 个字符"));
     }
-    let set = match current_llm_profiles(&state).await {
-        Ok(set) => set,
+    let ProfilesOnRecord { set, .. } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
         Err(response) => return response,
     };
     if set.profiles.iter().all(|p| p.id != id) {
@@ -2196,18 +2240,78 @@ impl ProfileInput {
     }
 }
 
+/// A profile as an admin creates one, with the key to save for its variable. The key is
+/// optional, and only here: an edit never touches a key, which has endpoints of its own.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfileCreateRequest {
+    #[serde(flatten)]
+    profile: ProfileInput,
+    #[serde(default)]
+    key: Option<String>,
+}
+
+/// The most an admin may type as a key: longer than any vendor's token.
+const MAX_KEY_CHARS: usize = 4096;
+
+/// A key as it is stored: trimmed, and nothing that would not go into a request header —
+/// no space, no line break, no control character, nothing outside printable ASCII.
+fn validated_key(raw: &str) -> Result<String, String> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return Err("key 不能为空；要回到环境变量，请用「清除」".into());
+    }
+    if key.chars().count() > MAX_KEY_CHARS {
+        return Err(format!("key 最多 {MAX_KEY_CHARS} 个字符"));
+    }
+    if !key.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("key 只能由可见 ASCII 字符组成，不能有空格、换行或中文".into());
+    }
+    Ok(key.to_string())
+}
+
+/// Seals `key` for the variable `key_env` and puts it on record, over what was saved
+/// before. Every profile reading that variable gets it. The log line names the profile
+/// and the variable, never the key.
+async fn save_key_value(
+    state: &AppState,
+    id: &str,
+    profile_name: &str,
+    key_env: &str,
+    key: &str,
+) -> Result<(), axum::response::Response> {
+    if !is_allowed_key_env(key_env) {
+        return Err(err_400(key_env_refusal(key_env)));
+    }
+    let sealed = llm_keys::seal(key_env, key, &llm_keys::SealingKey::derive(&state.auth.jwt_secret));
+    let row = LlmKeyValue {
+        name: key_env.to_string(),
+        sealed,
+        last_four: llm_keys::key_hint(key),
+    };
+    state.store.set_llm_key_value(&row).await.map_err(err_500)?;
+    tracing::info!(profile = %profile_name, id = %id, key_env = %key_env, "LLM key saved");
+    Ok(())
+}
+
 async fn create_llm_profile(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    Json(req): Json<ProfileInput>,
+    Json(req): Json<ProfileCreateRequest>,
 ) -> impl IntoResponse {
     if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
         return e;
     }
-    let profile = normalized_profile(req.overlay(LlmProfile::default()));
+    let profile = normalized_profile(req.profile.overlay(LlmProfile::default()));
     if let Err(msg) = validate_profile(&profile) {
         return err_400(msg);
     }
+    // Both are checked before anything is written, so a refused key leaves no profile behind.
+    let key = match req.key.as_deref().map(validated_key) {
+        Some(Ok(key)) => Some(key),
+        Some(Err(msg)) => return err_400(msg),
+        None => None,
+    };
     let settings = match stored_settings(&state).await {
         Ok(s) => s,
         Err(response) => return response,
@@ -2219,11 +2323,21 @@ async fn create_llm_profile(
         .map(|p| p.id.clone())
         .collect();
     let id = new_profile_id(&taken);
-    customs.push(LlmProfile { id, ..profile });
+    let (name, key_env) = (profile.name.clone(), profile.key_env.clone());
+    customs.push(LlmProfile { id: id.clone(), ..profile });
     if let Err(response) = save_custom_profiles(&state.store, &customs).await {
         return response;
     }
-    tracing::info!(profile = %customs.last().map(|p| p.name.as_str()).unwrap_or_default(), "LLM profile created");
+    tracing::info!(profile = %name, id = %id, "LLM profile created");
+    // The key goes on record only now that the profile is: a value other profiles read
+    // must not be replaced by a profile that failed to save.
+    let saved = match key {
+        Some(key) => save_key_value(&state, &id, &name, &key_env, &key).await,
+        None => Ok(()),
+    };
+    if let Err(response) = saved {
+        return response;
+    }
     llm_profiles_payload(&state).await
 }
 
@@ -2243,7 +2357,7 @@ async fn update_llm_profile(
     let mut customs = custom_profiles_from(&settings);
     let Some(position) = customs.iter().position(|p| p.id == id) else {
         return if builtin_profiles().iter().any(|p| p.id == id) {
-            err_400("内置配置不能改名称、Base URL 和 key；可以改它的模型，或新建一组")
+            err_400("内置配置不能改名称和 Base URL；可以改它的模型和 key，或新建一组")
         } else {
             err_no_profile(&id)
         };
@@ -2277,11 +2391,11 @@ async fn delete_llm_profile(
     if builtin_profiles().iter().any(|p| p.id == id) {
         return err_400("内置配置不能删除；换一组启用即可");
     }
-    let settings = match stored_settings(&state).await {
-        Ok(s) => s,
+    let ProfilesOnRecord { settings, set, .. } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
         Err(response) => return response,
     };
-    if llm_profiles_from_settings(&settings, &process_env).active_id == id {
+    if set.active_id == id {
         return err_400("正在启用的配置不能删除：先启用另一组");
     }
     let mut customs = custom_profiles_from(&settings);
@@ -2300,6 +2414,161 @@ async fn delete_llm_profile(
 }
 
 #[derive(Deserialize)]
+struct ProfileKeyRequest {
+    #[serde(default)]
+    key: String,
+}
+
+/// `PATCH /api/admin/llm/profiles/{id}/key` — saves the key of a profile's variable,
+/// sealed. It is what every profile reading that variable sends from then on, without a
+/// restart; the environment's value of the same name stands behind it until the value is
+/// cleared.
+async fn set_llm_profile_key(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+    Json(req): Json<ProfileKeyRequest>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let key = match validated_key(&req.key) {
+        Ok(key) => key,
+        Err(msg) => return err_400(msg),
+    };
+    let ProfilesOnRecord { set, .. } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
+        Err(response) => return response,
+    };
+    let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
+        return err_no_profile(&id);
+    };
+    if let Err(response) = save_key_value(&state, &profile.id, &profile.name, &profile.key_env, &key).await {
+        return response;
+    }
+    llm_profiles_payload(&state).await
+}
+
+/// `DELETE /api/admin/llm/profiles/{id}/key` — forgets what was saved for the profile's
+/// variable. Every profile reading it goes back to the environment's value, if any.
+async fn clear_llm_profile_key(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let ProfilesOnRecord { set, .. } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
+        Err(response) => return response,
+    };
+    let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
+        return err_no_profile(&id);
+    };
+    if let Err(e) = state.store.delete_llm_key_value(&profile.key_env).await {
+        return err_500(e);
+    }
+    tracing::info!(profile = %profile.name, id = %id, key_env = %profile.key_env, "LLM key cleared");
+    llm_profiles_payload(&state).await
+}
+
+/// How long the panel's key check waits for an answer.
+const KEY_VERIFY_TIMEOUT_SECS: u64 = 30;
+
+/// What the key check reports: whether the endpoint took the key, the status it answered
+/// with, and what it said — never the key.
+#[derive(Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LlmKeyVerify {
+    ok: bool,
+    status: Option<u16>,
+    message: Option<String>,
+}
+
+impl LlmKeyVerify {
+    fn refused(message: impl Into<String>) -> Self {
+        LlmKeyVerify { ok: false, status: None, message: Some(message.into()) }
+    }
+
+    /// From the status the endpoint answered with. A 2xx took the key. A 401 or 403
+    /// refused it, and said why in its own words. Anything else is neither, and is
+    /// reported as it came, for the admin to judge — a 404 is usually the model, not the key.
+    fn from_status(status: reqwest::StatusCode, body: &str) -> Self {
+        let said = quoted_error(body).unwrap_or_else(|| truncate_chars(body, 300));
+        let message = if status.is_success() {
+            format!("key 可用（{status}）")
+        } else if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            format!("key 被拒绝（{status}）：{said}")
+        } else {
+            format!("端点返回 {status}：{said}")
+        };
+        LlmKeyVerify { ok: status.is_success(), status: Some(status.as_u16()), message: Some(message) }
+    }
+}
+
+/// The smallest request a generation would make, with the key the profile would use. A
+/// profile with no key, or one that cannot be opened, is refused here rather than sent —
+/// never with another key in its place.
+async fn verify_profile_key(profile: &LlmProfileView, keys: &KeySources<'_>) -> LlmKeyVerify {
+    let key = keys.get(&profile.key_env);
+    let Some(key) = key.value() else {
+        return LlmKeyVerify::refused(match key {
+            ProfileKey::Unreadable => format!("key 无法解密，请重新填写（{}）", profile.key_env),
+            _ => format!("key 未设置：{}，先在上面填写", profile.key_env),
+        });
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(KEY_VERIFY_TIMEOUT_SECS))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let request = anthropic_messages_request(
+        &client,
+        &profile.base_url,
+        key,
+        &model_session_id("admin-key-verify"),
+        serde_json::json!({
+            "model": profile.model,
+            "max_tokens": 1,
+            "messages": [{"role": "user", "content": "ping"}],
+        }),
+    );
+    match request.send().await {
+        Ok(response) => {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            LlmKeyVerify::from_status(status, &body)
+        }
+        Err(e) if e.is_timeout() => LlmKeyVerify::refused(format!("连接 {} 超时", profile.base_url)),
+        Err(e) => LlmKeyVerify::refused(format!("无法连接 {}：{}", profile.base_url, request_error(&e))),
+    }
+}
+
+/// `POST /api/admin/llm/profiles/{id}/verify` — checks the key a profile would send, by
+/// sending it once. The profile need not be active, so a key can be checked before it is
+/// switched to.
+async fn verify_llm_profile_key(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
+        return e;
+    }
+    let ProfilesOnRecord { settings: _, set, keys } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
+        Err(response) => return response,
+    };
+    let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
+        return err_no_profile(&id);
+    };
+    let outcome = verify_profile_key(profile, &keys).await;
+    tracing::info!(profile = %profile.name, id = %id, ok = outcome.ok, status = ?outcome.status, "LLM key verified");
+    (StatusCode::OK, Json(outcome)).into_response()
+}
+
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LlmModelQuery {
     profile_id: Option<String>,
@@ -2310,7 +2579,8 @@ struct LlmModelQuery {
 /// `GET /api/admin/llm/models?profileId=…` — the chat models a profile's OpenCode gateway
 /// offers, for the Admin Panel's model picker. The profile need not be active. One that is
 /// not on record yet can be asked by `baseUrl` (+ `keyEnv`), so the picker works on a
-/// draft; with neither, the active profile is asked.
+/// draft; with neither, the active profile is asked. The key sent is the one generation
+/// would send: saved from the panel first, the environment after.
 async fn list_admin_llm_models(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
@@ -2319,30 +2589,28 @@ async fn list_admin_llm_models(
     if let Err(e) = auth::require_admin_viewer(&state, &headers).await {
         return e;
     }
-    let settings = match stored_settings(&state).await {
-        Ok(s) => s,
+    let ProfilesOnRecord { settings: _, set, keys } = match current_llm_profiles(&state).await {
+        Ok(on_record) => on_record,
         Err(response) => return response,
     };
     // Whose endpoint is asked, the Base URL to ask, and the key to send there.
     let (subject, base_url, key) = if let Some(id) = non_blank(query.profile_id.as_ref()) {
-        let set = llm_profiles_from_settings(&settings, &process_env);
         let Some(profile) = set.profiles.iter().find(|p| p.id == id) else {
             return err_no_profile(&id);
         };
         (
             format!("「{}」的 Base URL", profile.name),
             profile.base_url.clone(),
-            key_from(&profile.key_env, &process_env),
+            keys.get(&profile.key_env).value().map(str::to_string),
         )
     } else if let Some(base_url) = non_blank(query.base_url.as_ref()) {
         let key_env = normalized_key_env(&query.key_env.unwrap_or_default());
         if !is_allowed_key_env(&key_env) {
             return err_400(key_env_refusal(&key_env));
         }
-        ("这个 Base URL".to_string(), base_url, key_from(&key_env, &process_env))
+        ("这个 Base URL".to_string(), base_url, keys.get(&key_env).value().map(str::to_string))
     } else {
-        let set = llm_profiles_from_settings(&settings, &process_env);
-        let config = config_for_profile(&set, &state.llm, &process_env);
+        let config = config_for_profile(&set, &state.llm, &keys);
         (format!("「{}」的 Base URL", config.profile), config.base_url, config.api_key)
     };
     let Some((root, plan)) = opencode_gateway(&base_url) else {
@@ -5499,6 +5767,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
     fn deployment() -> LlmConfig {
         LlmConfig {
             api_key: Some("deploy-key".into()),
+            key_unreadable: false,
             key_env: DEFAULT_KEY_ENV.into(),
             profile: DEPLOYMENT_PROFILE_NAME.into(),
             base_url: DEFAULT_LLM_BASE_URL.into(),
@@ -5506,11 +5775,32 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         }
     }
 
+    /// The effective config under `settings`, with nothing saved and the environment
+    /// `env`: what the server sees before the panel saves anything.
     fn effective(
         settings: &std::collections::HashMap<String, String>,
-        env: &impl Fn(&str) -> Option<String>,
+        env: &(impl Fn(&str) -> Option<String> + Send + Sync),
     ) -> LlmConfig {
-        config_for_profile(&llm_profiles_from_settings(settings, env), &deployment(), env)
+        let keys = KeySources::new(env);
+        config_for_profile(&llm_profiles_from_settings(settings, &keys), &deployment(), &keys)
+    }
+
+    /// The key a profile reads from `env`, nothing saved.
+    fn env_key(env: &(impl Fn(&str) -> Option<String> + Send + Sync), name: &str) -> Option<String> {
+        KeySources::new(env).get(name).value().map(str::to_string)
+    }
+
+    /// What the store holds once keys were saved under `sealed_with`: rows as `seal` leaves them.
+    fn sealed_rows(sealed_with: &str, pairs: &[(&str, &str)]) -> Vec<LlmKeyValue> {
+        let sealing = llm_keys::SealingKey::derive(sealed_with);
+        pairs
+            .iter()
+            .map(|(name, key)| LlmKeyValue {
+                name: (*name).to_string(),
+                sealed: llm_keys::seal(name, key, &sealing),
+                last_four: llm_keys::key_hint(key),
+            })
+            .collect()
     }
 
     /// `migrate_legacy_llm_settings` without the database, to see what a plan leaves behind.
@@ -5621,17 +5911,25 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         assert_eq!(none.profile, "No key");
         assert_eq!(none.api_key, None);
 
-        // Nothing on record, or a profile that is gone: the deployment's own variables.
+        // Nothing on record, or a profile that is gone: the deployment's own variables,
+        // its key read the way a profile reads one — saved first, the environment after.
         settings.remove(SETTING_ACTIVE_PROFILE);
-        assert_eq!(effective(&settings, &env), deployment());
+        let by_default = effective(&settings, &env);
+        let own = deployment();
+        assert_eq!(
+            (by_default.profile.as_str(), by_default.base_url.as_str(), by_default.model.as_str()),
+            (own.profile.as_str(), own.base_url.as_str(), own.model.as_str())
+        );
+        assert_eq!(by_default.key_env, "LLM_API_KEY");
+        assert_eq!(by_default.api_key.as_deref(), Some("minimax-key"));
         settings.insert(SETTING_ACTIVE_PROFILE.into(), "deleted-one".into());
-        assert_eq!(effective(&settings, &env), deployment());
+        assert_eq!(effective(&settings, &env), by_default);
 
         // INV-1295's keys no longer have a say.
         settings.remove(SETTING_ACTIVE_PROFILE);
         settings.insert("llm_model".into(), "old-model".into());
         settings.insert("llm_base_url".into(), "https://old.invalid/anthropic".into());
-        assert_eq!(effective(&settings, &env), deployment());
+        assert_eq!(effective(&settings, &env), by_default);
     }
 
     #[test]
@@ -5643,7 +5941,8 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             (SETTING_CUSTOM_PROFILES, custom),
             (&model_setting_key("minimax"), "MiniMax-M3.1-Flash"),
         ]);
-        let set = llm_profiles_from_settings(&settings, &env);
+        let keys = KeySources::new(&env);
+        let set = llm_profiles_from_settings(&settings, &keys);
         assert_eq!(set.active_id, "custom-1");
         let ids: Vec<&str> = set.profiles.iter().map(|p| p.id.as_str()).collect();
         assert_eq!(ids, ["minimax", "opencode-go", "opencode", "custom-1"]);
@@ -5662,10 +5961,27 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
 
         // The shape the Admin Panel reads.
         let json = serde_json::to_value(view("custom-1")).unwrap();
-        for key in ["id", "name", "baseUrl", "model", "defaultModel", "keyEnv", "builtin", "active", "keySet"] {
+        for key in [
+            "id",
+            "name",
+            "baseUrl",
+            "model",
+            "defaultModel",
+            "keyEnv",
+            "keySource",
+            "keySet",
+            "keyUnreadable",
+            "savedKeyHint",
+            "builtin",
+            "active",
+        ] {
             assert!(json.get(key).is_some(), "{key} missing from {json}");
         }
         assert!(json.get("api_key").is_none());
+        // Where each key comes from, and nothing of what it is.
+        assert_eq!(view("custom-1").key_source, "none");
+        assert_eq!(view("opencode-go").key_source, "env");
+        assert!(!view("opencode-go").key_unreadable && view("opencode-go").saved_key_hint.is_none());
     }
 
     #[test]
@@ -5700,13 +6016,13 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             ("LLM_API_KEY_PADDED", " padded "),
         ]);
         // A refused name reads nothing, even when the variable is there and a proper one is too.
-        assert_eq!(key_from("JWT_SECRET", &env), None);
-        assert_eq!(key_from("LLM_API_KEY_ABSENT", &env), None);
-        assert_eq!(key_from("", &env), None);
+        assert_eq!(env_key(&env, "JWT_SECRET"), None);
+        assert_eq!(env_key(&env, "LLM_API_KEY_ABSENT"), None);
+        assert_eq!(env_key(&env, ""), None);
         // An empty value is no key.
-        assert_eq!(key_from("LLM_API_KEY_BLANK", &env), None);
-        assert_eq!(key_from("LLM_API_KEY_PADDED", &env).as_deref(), Some("padded"));
-        assert_eq!(key_from("LLM_API_KEY", &env).as_deref(), Some("minimax-key"));
+        assert_eq!(env_key(&env, "LLM_API_KEY_BLANK"), None);
+        assert_eq!(env_key(&env, "LLM_API_KEY_PADDED").as_deref(), Some("padded"));
+        assert_eq!(env_key(&env, "LLM_API_KEY").as_deref(), Some("minimax-key"));
         assert_eq!(normalized_key_env("  "), DEFAULT_KEY_ENV);
         assert_eq!(normalized_key_env(" LLM_API_KEY_X "), "LLM_API_KEY_X");
     }
@@ -5752,7 +6068,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         }
         assert_eq!(
             validate_base_url("https://user:secret@example.invalid/anthropic").unwrap_err(),
-            "Base URL 不能带账号或 key：key 只放在环境变量里"
+            "Base URL 不能带账号或 key"
         );
     }
 
@@ -5773,6 +6089,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
     async fn test_missing_key_is_named_in_the_error() {
         let config = LlmConfig {
             api_key: None,
+            key_unreadable: false,
             key_env: "LLM_API_KEY_OPENCODE".into(),
             profile: "OpenCode Go".into(),
             base_url: "http://127.0.0.1:1".into(),
@@ -5782,6 +6099,151 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             .await
             .unwrap_err();
         assert!(err.contains("OpenCode Go") && err.contains("LLM_API_KEY_OPENCODE"), "{err}");
+    }
+
+    #[test]
+    fn test_saved_key_wins_and_clearing_returns_to_the_environment() {
+        let env = env_of(&[("LLM_API_KEY", "minimax-key"), ("LLM_API_KEY_OPENCODE", "opencode-key")]);
+        let settings = settings_of(&[(SETTING_ACTIVE_PROFILE, "opencode-go")]);
+        let sealing = llm_keys::SealingKey::derive("jwt-secret-a");
+        let view = |keys: &KeySources<'_>, id: &str| {
+            llm_profiles_from_settings(&settings, keys).profiles.into_iter().find(|p| p.id == id).unwrap()
+        };
+        let config = |keys: &KeySources<'_>| {
+            config_for_profile(&llm_profiles_from_settings(&settings, keys), &deployment(), keys)
+        };
+
+        // Before anything is saved, the environment's value is sent, as it always was.
+        let keys = KeySources::open_all(Vec::new(), &env, &sealing);
+        assert_eq!(config(&keys).api_key.as_deref(), Some("opencode-key"));
+
+        // Saved from the panel: that value is sent, and both OpenCode profiles — reading
+        // the same variable — are filled by it.
+        let keys = KeySources::open_all(
+            sealed_rows("jwt-secret-a", &[("LLM_API_KEY_OPENCODE", "sk-saved-opencode-0001")]),
+            &env,
+            &sealing,
+        );
+        for id in ["opencode-go", "opencode"] {
+            let profile = view(&keys, id);
+            assert_eq!(profile.key_source, "saved", "{id}");
+            assert!(profile.key_set && !profile.key_unreadable);
+            assert_eq!(profile.saved_key_hint.as_deref(), Some("····0001"));
+        }
+        // A profile on another variable is not filled by it.
+        assert_eq!(view(&keys, "minimax").key_source, "env");
+        assert_eq!(config(&keys).api_key.as_deref(), Some("sk-saved-opencode-0001"));
+
+        // What the panel is answered names the source and the hint, and no value: not the
+        // saved one, not the environment's.
+        let set = llm_profiles_from_settings(&settings, &keys);
+        let json = profiles_payload(&set, &config(&keys), &keys).to_string();
+        assert!(json.contains(r#""keySource":"saved""#) && json.contains("····0001"), "{json}");
+        assert!(json.contains(r#""keySource":"env""#));
+        for value in ["sk-saved-opencode-0001", "opencode-key", "minimax-key"] {
+            assert!(!json.contains(value), "{value} is in {json}");
+        }
+        assert!(!format!("{keys:?}").contains("sk-saved"), "Debug prints a key");
+
+        // Cleared: the environment's value is sent again, the behaviour of before.
+        let keys = KeySources::open_all(Vec::new(), &env, &sealing);
+        assert_eq!(config(&keys).api_key.as_deref(), Some("opencode-key"));
+        let go = view(&keys, "opencode-go");
+        assert_eq!(go.key_source, "env");
+        assert_eq!(go.saved_key_hint, None);
+
+        // No profile on record: the deployment's own variables, under the same rule.
+        let settings = settings_of(&[]);
+        let keys = KeySources::open_all(
+            sealed_rows("jwt-secret-a", &[("LLM_API_KEY", "sk-saved-minimax-0002")]),
+            &env,
+            &sealing,
+        );
+        let config = config_for_profile(&llm_profiles_from_settings(&settings, &keys), &deployment(), &keys);
+        assert_eq!(config.profile, DEPLOYMENT_PROFILE_NAME);
+        assert_eq!(config.api_key.as_deref(), Some("sk-saved-minimax-0002"));
+    }
+
+    #[tokio::test]
+    async fn test_unreadable_key_fails_naming_the_profile_and_variable() {
+        let env = env_of(&[("LLM_API_KEY_OPENCODE", "opencode-key")]);
+        let settings = settings_of(&[(SETTING_ACTIVE_PROFILE, "opencode-go")]);
+        // Sealed under a JWT_SECRET that is no longer the deployment's.
+        let rows = sealed_rows("the-old-secret", &[("LLM_API_KEY_OPENCODE", "sk-old-7b7b")]);
+        let keys = KeySources::open_all(rows, &env, &llm_keys::SealingKey::derive("the-new-secret"));
+        assert_eq!(keys.get("LLM_API_KEY_OPENCODE"), ProfileKey::Unreadable);
+
+        // The panel is told to fill it in again, and still sees what was saved.
+        let set = llm_profiles_from_settings(&settings, &keys);
+        let go = set.profiles.iter().find(|p| p.id == "opencode-go").unwrap();
+        assert!(go.key_unreadable && !go.key_set);
+        assert_eq!(go.key_source, "none");
+        assert_eq!(go.saved_key_hint.as_deref(), Some("····7b7b"));
+
+        // The environment's value for the same variable is not used in its place: the call
+        // fails, and says which profile and which variable to fill in.
+        let config = config_for_profile(&set, &deployment(), &keys);
+        assert_eq!(config.api_key, None);
+        assert!(config.key_unreadable);
+        let err = call_llm_anthropic_with_tokens(&config, "system", &[], 8, "session")
+            .await
+            .unwrap_err();
+        assert!(err.contains("无法解密") && err.contains("OpenCode Go") && err.contains("LLM_API_KEY_OPENCODE"), "{err}");
+        assert!(!err.contains("7b7b") && !err.contains("opencode-key"), "{err}");
+    }
+
+    #[test]
+    fn test_key_validation() {
+        assert_eq!(validated_key("  sk-abc_DEF-123  "), Ok("sk-abc_DEF-123".to_string()));
+        let blank = Err("key 不能为空；要回到环境变量，请用「清除」".to_string());
+        assert_eq!(validated_key(""), blank);
+        assert_eq!(validated_key("   "), blank);
+        let long = "k".repeat(MAX_KEY_CHARS);
+        assert_eq!(validated_key(&long), Ok(long.clone()));
+        assert_eq!(
+            validated_key(&format!("{long}k")),
+            Err(format!("key 最多 {MAX_KEY_CHARS} 个字符"))
+        );
+        // Nothing that would not go into a request header as is.
+        for bad in ["sk abc", "sk\r\nabc", "sk\u{7f}", "sk·abcd", "密钥"] {
+            assert_eq!(
+                validated_key(bad).unwrap_err(),
+                "key 只能由可见 ASCII 字符组成，不能有空格、换行或中文",
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_key_check_reports_what_the_endpoint_answered() {
+        let ok = LlmKeyVerify::from_status(reqwest::StatusCode::OK, r#"{"content":[]}"#);
+        assert!(ok.ok);
+        assert_eq!(ok.status, Some(200));
+        assert_eq!(ok.message.as_deref(), Some("key 可用（200 OK）"));
+
+        // A refusal quotes the gateway's own words, from whichever field it used.
+        let refused = LlmKeyVerify::from_status(
+            reqwest::StatusCode::UNAUTHORIZED,
+            r#"{"error":{"message":"Invalid API key"}}"#,
+        );
+        assert!(!refused.ok);
+        assert_eq!(refused.status, Some(401));
+        assert_eq!(refused.message.as_deref(), Some("key 被拒绝（401 Unauthorized）：Invalid API key"));
+        assert_eq!(
+            LlmKeyVerify::from_status(reqwest::StatusCode::FORBIDDEN, r#"{"message":"nope"}"#)
+                .message
+                .as_deref(),
+            Some("key 被拒绝（403 Forbidden）：nope")
+        );
+        // Anything else is reported as it came: the model, most likely, not the key.
+        let not_found = LlmKeyVerify::from_status(reqwest::StatusCode::NOT_FOUND, "<html>no such model</html>");
+        assert!(!not_found.ok);
+        assert_eq!(not_found.status, Some(404));
+        assert_eq!(not_found.message.as_deref(), Some("端点返回 404 Not Found：<html>no such model</html>"));
+        assert_eq!(
+            LlmKeyVerify::from_status(reqwest::StatusCode::BAD_REQUEST, "").message.as_deref(),
+            Some("端点返回 400 Bad Request：")
+        );
     }
 
     #[test]
@@ -6019,10 +6481,12 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         assert_eq!(json[2]["goMonthlyAllowance"], serde_json::Value::Null);
     }
 
-    /// Read off the wire, the way lumenbox's header test does it: a loopback endpoint
-    /// records one request and answers it with a plain Anthropic message.
-    #[tokio::test]
-    async fn test_llm_request_names_itself_and_carries_its_session() {
+    /// A loopback endpoint that records one request and answers it as told. Yields its
+    /// address, and a handle for the request's head and body.
+    fn one_request_server(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (SocketAddr, std::thread::JoinHandle<(String, Vec<u8>)>) {
         use std::io::{Read, Write};
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6053,20 +6517,28 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
                 assert!(n > 0, "client closed before sending a whole request");
             }
             let head_end = request.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
-            let head = String::from_utf8_lossy(&request[..head_end]).to_string();
-
-            let body = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+            let (head, sent) = (request[..head_end].to_vec(), request[head_end + 4..].to_vec());
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                "{status_line}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
                 body.len(),
                 body
             );
             stream.write_all(response.as_bytes()).unwrap();
-            head
+            (String::from_utf8_lossy(&head).to_string(), sent)
         });
+        (addr, server)
+    }
+
+    /// Read off the wire, the way lumenbox's header test does it: a loopback endpoint
+    /// records one request and answers it with a plain Anthropic message.
+    #[tokio::test]
+    async fn test_llm_request_names_itself_and_carries_its_session() {
+        let message = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let (addr, server) = one_request_server("HTTP/1.1 200 OK", message);
 
         let config = LlmConfig {
             api_key: Some("k-test".into()),
+            key_unreadable: false,
             key_env: "LLM_API_KEY_TEST".into(),
             profile: "测试".into(),
             base_url: format!("http://{addr}"),
@@ -6082,7 +6554,7 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
         .await;
         assert_eq!(out.unwrap(), "ok");
 
-        let head = server.join().unwrap();
+        let (head, _) = server.join().unwrap();
         let header = |name: &str| {
             head.lines().find_map(|l| {
                 let (field, value) = l.split_once(':')?;
@@ -6102,6 +6574,302 @@ data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input
             Some(model_session_id("article:episode-1").as_str())
         );
         assert_eq!(header("x-api-key").as_deref(), Some("k-test"));
+    }
+
+    #[tokio::test]
+    async fn test_key_check_sends_the_saved_key_as_a_generation_would() {
+        let env = env_of(&[]);
+        let settings = settings_of(&[]);
+        let view = |base_url: String, keys: &KeySources<'_>| {
+            profile_view(
+                LlmProfile {
+                    id: "custom-1".into(),
+                    name: "测试".into(),
+                    base_url,
+                    model: "m".into(),
+                    key_env: "LLM_API_KEY_TEST".into(),
+                },
+                false,
+                "",
+                &settings,
+                keys,
+            )
+        };
+        let sealing = llm_keys::SealingKey::derive("jwt-secret-a");
+        let keys = KeySources::open_all(
+            sealed_rows("jwt-secret-a", &[("LLM_API_KEY_TEST", "sk-saved-test-0003")]),
+            &env,
+            &sealing,
+        );
+
+        // The key is the saved one, on the same request a generation sends.
+        let message = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"."}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let (addr, server) = one_request_server("HTTP/1.1 200 OK", message);
+        let outcome = verify_profile_key(&view(format!("http://{addr}"), &keys), &keys).await;
+        assert!(outcome.ok);
+        let (head, sent) = server.join().unwrap();
+        assert!(head.starts_with("POST /v1/messages HTTP/1.1"), "{head}");
+        assert!(
+            head.to_ascii_lowercase().contains("\r\nx-api-key: sk-saved-test-0003\r\n"),
+            "{head}"
+        );
+        let sent: serde_json::Value = serde_json::from_slice(&sent).unwrap();
+        assert_eq!(
+            sent,
+            serde_json::json!({"model": "m", "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}]})
+        );
+
+        // A refusal comes back as the gateway's words, and without the key.
+        let (addr, server) = one_request_server("HTTP/1.1 401 Unauthorized", r#"{"error":{"message":"Invalid API key"}}"#);
+        let outcome = verify_profile_key(&view(format!("http://{addr}"), &keys), &keys).await;
+        server.join().unwrap();
+        assert_eq!(outcome.status, Some(401));
+        assert_eq!(outcome.message.as_deref(), Some("key 被拒绝（401 Unauthorized）：Invalid API key"));
+        assert!(!format!("{outcome:?}").contains("sk-saved"), "{outcome:?}");
+
+        // Nothing to send is nothing sent: not the environment's value, not another key.
+        let env = env_of(&[("LLM_API_KEY_TEST", "env-key")]);
+        let unreadable = KeySources::open_all(
+            sealed_rows("jwt-secret-b", &[("LLM_API_KEY_TEST", "sk-old-0000")]),
+            &env,
+            &sealing,
+        );
+        let outcome = verify_profile_key(&view("http://127.0.0.1:1".into(), &unreadable), &unreadable).await;
+        assert_eq!(outcome.message.as_deref(), Some("key 无法解密，请重新填写（LLM_API_KEY_TEST）"));
+        let none = env_of(&[]);
+        let missing = KeySources::new(&none);
+        let outcome = verify_profile_key(&view("http://127.0.0.1:1".into(), &missing), &missing).await;
+        assert_eq!(outcome.message.as_deref(), Some("key 未设置：LLM_API_KEY_TEST，先在上面填写"));
+    }
+
+    /// An app state on a database of its own, as the server would build one, with one
+    /// admin API token. Needs the test database the store tests use.
+    async fn test_app(jwt_secret: &str) -> AppState {
+        let url = std::env::var("DATABASE_URL")
+            .unwrap_or_else(|_| "postgres://lumenpod:lumenpod@127.0.0.1:5488/lumenpod".into());
+        let server = url.rsplit_once('/').map(|(server, _)| server.to_string()).unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&server)
+            .await
+            .unwrap();
+        let db_name = format!("lumenpod_api_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(&format!("CREATE DATABASE \"{db_name}\"")).execute(&pool).await.unwrap();
+        pool.close().await;
+        let store = Store::new(&format!("{server}/{db_name}")).await.unwrap();
+        AppState {
+            store: Arc::new(store),
+            auth: auth::AuthConfig {
+                google_client_id: String::new(),
+                google_client_secret: String::new(),
+                google_redirect_uri: String::new(),
+                jwt_secret: jwt_secret.to_string(),
+                admin_emails: Vec::new(),
+                api_tokens: vec!["test-admin-token".into()],
+            },
+            llm: deployment(),
+            audio_dir: String::new(),
+            static_dir: String::new(),
+            batch_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            article_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            chapter_tasks: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+
+    fn admin_headers() -> axum::http::HeaderMap {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(axum::http::header::AUTHORIZATION, "Bearer test-admin-token".parse().unwrap());
+        headers
+    }
+
+    /// The status and body a handler answered with.
+    async fn answered(response: axum::response::Response) -> (StatusCode, String) {
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        (status, String::from_utf8_lossy(&bytes).to_string())
+    }
+
+    #[tokio::test]
+    async fn test_saved_key_lives_in_the_store_sealed_and_in_no_response() {
+        const KEY: &str = "sk-panel-5e5e";
+        let state = test_app("jwt-secret-a").await;
+        let deployment = deployment();
+        let save = |state: &AppState, id: &str, headers: axum::http::HeaderMap, key: &str| {
+            set_llm_profile_key(
+                State(state.clone()),
+                headers,
+                Path(id.into()),
+                Json(ProfileKeyRequest { key: key.into() }),
+            )
+        };
+
+        // Admin only, to write and to read alike.
+        let anonymous = axum::http::HeaderMap::new();
+        let (status, _) = answered(save(&state, "opencode-go", anonymous.clone(), KEY).await.into_response()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _) = answered(list_llm_profiles(State(state.clone()), anonymous).await.into_response()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(state.store.get_llm_key_values().await.unwrap().is_empty());
+
+        // Saved: the answer says so, and the last four characters — never the key.
+        let (status, body) = answered(save(&state, "opencode-go", admin_headers(), &format!("  {KEY}  ")).await.into_response()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(KEY), "{body}");
+        assert!(body.contains(r#""savedKeyHint":"····5e5e""#), "{body}");
+        let (status, listing) =
+            answered(list_llm_profiles(State(state.clone()), admin_headers()).await.into_response()).await;
+        assert_eq!(status, StatusCode::OK);
+        let listed: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        let source = |id: &str| {
+            listed["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap()["keySource"]
+                .clone()
+        };
+        // Both profiles reading the variable are filled by the one value.
+        assert_eq!(source("opencode-go"), "saved");
+        assert_eq!(source("opencode"), "saved");
+        assert_eq!(source("minimax"), "none");
+
+        // The store holds the seal alone.
+        let rows = state.store.get_llm_key_values().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "LLM_API_KEY_OPENCODE");
+        assert!(rows[0].sealed.starts_with("v1:") && !rows[0].sealed.contains(KEY), "{}", rows[0].sealed);
+        assert_eq!(rows[0].last_four, "····5e5e");
+        let sealed_before = rows[0].sealed.clone();
+
+        // A refused key changes nothing, and a profile that is not there gets none.
+        for bad in ["", "  ", "sk abc", "sk\nabc"] {
+            let (status, _) = answered(save(&state, "opencode-go", admin_headers(), bad).await.into_response()).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{bad:?}");
+        }
+        let (status, _) = answered(save(&state, "nope", admin_headers(), KEY).await.into_response()).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let rows = state.store.get_llm_key_values().await.unwrap();
+        assert_eq!((rows.len(), rows[0].sealed.as_str()), (1, sealed_before.as_str()));
+
+        // The next generation uses it: no restart, no environment variable.
+        state.store.set_setting(SETTING_ACTIVE_PROFILE, "opencode-go").await.unwrap();
+        let config = resolve_effective_llm(&state.store, &deployment, "jwt-secret-a").await;
+        assert_eq!(config.profile, "OpenCode Go");
+        assert_eq!(config.api_key.as_deref(), Some(KEY));
+
+        // Under another JWT_SECRET it does not open, and the panel is told so.
+        let config = resolve_effective_llm(&state.store, &deployment, "jwt-secret-b").await;
+        assert_eq!(config.api_key, None);
+        assert!(config.key_unreadable);
+        let mut state = state;
+        state.auth.jwt_secret = "jwt-secret-b".into();
+        let (_, listing) = answered(list_llm_profiles(State(state.clone()), admin_headers()).await.into_response()).await;
+        let rotated: serde_json::Value = serde_json::from_str(&listing).unwrap();
+        let go_rotated = |id: &str| {
+            rotated["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == id)
+                .unwrap()
+                .clone()
+        };
+        for profile in [go_rotated("opencode-go"), go_rotated("opencode")] {
+            assert_eq!(profile["keyUnreadable"], true, "{profile}");
+            assert_eq!(profile["keySource"], "none");
+            assert_eq!(profile["savedKeyHint"], "····5e5e");
+        }
+        // The check refuses it here rather than sending anything.
+        let (status, body) = answered(
+            verify_llm_profile_key(State(state.clone()), admin_headers(), Path("opencode-go".into()))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let outcome: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(outcome["ok"], false);
+        assert!(outcome["message"].as_str().unwrap().contains("无法解密"), "{outcome}");
+
+        // Cleared: nothing on record, and the key is nobody's again.
+        let (status, body) = answered(
+            clear_llm_profile_key(State(state.clone()), admin_headers(), Path("opencode-go".into()))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains(r#""keySource":"saved""#) && !body.contains(KEY), "{body}");
+        assert!(state.store.get_llm_key_values().await.unwrap().is_empty());
+        let config = resolve_effective_llm(&state.store, &deployment, "jwt-secret-b").await;
+        assert_ne!(config.api_key.as_deref(), Some(KEY));
+
+        // A new profile can bring its key; the check then sends that key, nothing else.
+        let message = r#"{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"."}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":1}}"#;
+        let (addr, server) = one_request_server("HTTP/1.1 200 OK", message);
+        let created = serde_json::from_value(serde_json::json!({
+            "name": "测试", "baseUrl": format!("http://{addr}"), "model": "m",
+            "keyEnv": "LLM_API_KEY_TEST", "key": "sk-new-profile-9a9a",
+        }))
+        .unwrap();
+        let (status, body) = answered(
+            create_llm_profile(State(state.clone()), admin_headers(), Json(created))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("sk-new-profile-9a9a") && body.contains("····9a9a"), "{body}");
+        let created: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let id = created["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "测试")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, body) = answered(
+            verify_llm_profile_key(State(state.clone()), admin_headers(), Path(id.clone()))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"], true);
+        let (head, _) = server.join().unwrap();
+        assert!(head.to_ascii_lowercase().contains("x-api-key: sk-new-profile-9a9a"), "{head}");
+
+        // An edit has no field for a key: one sent there is not saved.
+        let edit = serde_json::from_value(serde_json::json!({"name": "改名", "key": "sk-smuggled"})).unwrap();
+        let (status, body) = answered(
+            update_llm_profile(State(state.clone()), admin_headers(), Path(id.clone()), Json(edit))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let rows = state.store.get_llm_key_values().await.unwrap();
+        assert_eq!(rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["LLM_API_KEY_TEST"]);
+        let opened = llm_keys::open("LLM_API_KEY_TEST", &rows[0].sealed, &llm_keys::SealingKey::derive("jwt-secret-b"));
+        assert_eq!(opened.as_deref(), Some("sk-new-profile-9a9a"));
+
+        // A refused key leaves no profile behind.
+        let refused = serde_json::from_value(serde_json::json!({
+            "name": "Bad", "baseUrl": "https://example.invalid/anthropic", "model": "m", "key": "bad key",
+        }))
+        .unwrap();
+        let (status, _) = answered(
+            create_llm_profile(State(state.clone()), admin_headers(), Json(refused))
+                .await
+                .into_response(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let settings = state.store.get_settings().await.unwrap();
+        assert!(!settings.get(SETTING_CUSTOM_PROFILES).map(String::as_str).unwrap_or("").contains("Bad"));
     }
 
     #[test]
