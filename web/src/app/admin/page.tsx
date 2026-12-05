@@ -25,19 +25,30 @@ interface Invite {
   accepted_at?: string;
 }
 
+/** Where a key comes from, as every profile listing and the effective config say. */
+interface LlmKeyState {
+  /** The variable the key is read from. The key itself never reaches the panel. */
+  keyEnv: string;
+  /** "saved": typed in the panel and sealed in the database. "env": the environment's
+   * value. "none": unset, or saved but no longer readable. */
+  keySource: "saved" | "env" | "none";
+  keySet: boolean;
+  /** A value is saved for the variable but cannot be opened: JWT_SECRET changed since. */
+  keyUnreadable: boolean;
+  /** `····abcd` when a value is saved; the rest of it is never listed. */
+  savedKeyHint: string | null;
+}
+
 /** One retained LLM configuration, as `GET /api/admin/llm/profiles` lists it. */
-interface LlmProfile {
+interface LlmProfile extends LlmKeyState {
   id: string;
   name: string;
   baseUrl: string;
   /** The model asked now: a stored override, else the profile's own. */
   model: string;
   defaultModel: string;
-  /** Environment variable holding the key; the key itself never reaches the panel. */
-  keyEnv: string;
   builtin: boolean;
   active: boolean;
-  keySet: boolean;
 }
 
 /** The profile list, which is also how every write to the profiles answers. */
@@ -46,7 +57,16 @@ interface LlmProfileList {
   activeProfileId: string;
   profiles: LlmProfile[];
   /** What the next generation will use. */
-  effective: { profile: string; baseUrl: string; model: string; keyEnv: string; keySet: boolean };
+  effective: { profile: string; baseUrl: string; model: string } & LlmKeyState;
+}
+
+/** `POST /api/admin/llm/profiles/{id}/verify`: whether the endpoint took the key. */
+interface LlmKeyCheck {
+  /** What was checked, so a result is not shown for another key or another model. */
+  checkedFor: string;
+  ok: boolean;
+  status?: number | null;
+  message?: string | null;
 }
 
 /** What a custom profile is created or edited from. */
@@ -116,6 +136,48 @@ const BADGE_TONES = {
 };
 const badge = (tone: keyof typeof BADGE_TONES) => `text-[10px] px-1.5 py-0.5 rounded font-mono ${BADGE_TONES[tone]}`;
 
+/** Whether a value is saved for the key's variable, readable or not. */
+const hasSavedKey = (key: LlmKeyState) => key.keySource === "saved" || key.keyUnreadable;
+
+/** The one line the panel says about a key: where it comes from, and at most its last four
+ * characters. */
+function keyBadge(key: LlmKeyState): { tone: keyof typeof BADGE_TONES; text: string; title: string } {
+  if (key.keyUnreadable) {
+    return {
+      tone: "red",
+      text: "key 无法解密，请重新填写",
+      title: `${key.keyEnv} 在后台保存过，但现在的 JWT_SECRET 解不开它：换回原来的 JWT_SECRET，或重新填写`,
+    };
+  }
+  if (key.keySource === "saved") {
+    return {
+      tone: "blue",
+      text: `key 已保存 ${key.savedKeyHint ?? ""}`.trim(),
+      title: `保存在后台，优先于环境变量 ${key.keyEnv}；清除后回到环境变量`,
+    };
+  }
+  if (key.keySource === "env") {
+    return {
+      tone: "gray",
+      text: `key 来自环境变量 · ${key.keyEnv}`,
+      title: "可以在下面填写；后台保存的值优先于环境变量",
+    };
+  }
+  return {
+    tone: "red",
+    text: `key 未设置 · ${key.keyEnv}`,
+    title: "在下面填写，或设置这个环境变量后重启服务",
+  };
+}
+
+/** How the effective line names a key: where it comes from, never what it is. */
+function keyStateText(key: LlmKeyState): string {
+  if (key.keyUnreadable) return "无法解密";
+  if (key.keySource === "saved") return `后台保存 ${key.savedKeyHint ?? ""}`.trim();
+  if (key.keySource === "env") return "来自环境变量";
+  return "未设置";
+}
+
 export default function AdminPage() {
   const { user, loading: authLoading } = useAuth();
   const [users, setUsers] = useState<AdminUser[]>([]);
@@ -123,11 +185,18 @@ export default function AdminPage() {
   const [profiles, setProfiles] = useState<LlmProfileList | null>(null);
   // What is typed in each profile's model field; filled from the list until edited.
   const [modelDrafts, setModelDrafts] = useState<Record<string, string>>({});
+  // What is typed in each profile's key field. Never filled from the list: a saved key is
+  // not sent back, so there is nothing to fill it with.
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
+  // The last key check of each profile.
+  const [keyChecks, setKeyChecks] = useState<Record<string, LlmKeyCheck>>({});
   // The profile write in flight, so the others wait rather than race it.
   const [profileBusy, setProfileBusy] = useState<string | null>(null);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState<ProfileDraft>(EMPTY_DRAFT);
   const [newProfile, setNewProfile] = useState<ProfileDraft>(EMPTY_DRAFT);
+  // The key a new profile is created with, if any.
+  const [newProfileKey, setNewProfileKey] = useState("");
   // The catalogue belongs to one picker at a time: the one it was last enumerated for.
   const [catalogFor, setCatalogFor] = useState<string | null>(null);
   const [llmCatalog, setLlmCatalog] = useState<LlmModelCatalog | null>(null);
@@ -327,17 +396,71 @@ export default function AdminPage() {
     );
   };
 
+  // The key field of one profile: type a value to save it for the variable, forget what is
+  // saved, or check the key that would be sent. Nothing here shows a saved key.
+  const keyRow = (profile: LlmProfile) => {
+    const typed = keyDrafts[profile.id] ?? "";
+    const check = keyChecks[profile.id];
+    const shared = (profiles?.profiles ?? []).filter((p) => p.keyEnv === profile.keyEnv && p.id !== profile.id);
+    return (
+      <div className="mt-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs text-zinc-500 dark:text-zinc-400">key</span>
+          <input
+            type="password"
+            value={typed}
+            onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [profile.id]: e.target.value }))}
+            onKeyDown={(e) => e.key === "Enter" && saveKey(profile)}
+            placeholder={hasSavedKey(profile) ? "重新填写会替换已保存的值" : `填 ${profile.keyEnv} 的值`}
+            autoComplete="new-password"
+            spellCheck={false}
+            aria-label={`「${profile.name}」的 key`}
+            className={`${inputClass} flex-1 min-w-48`}
+          />
+          <button onClick={() => saveKey(profile)} disabled={!idle || typed.trim() === ""} className={primaryButton}>
+            保存 key
+          </button>
+          {hasSavedKey(profile) && (
+            <button onClick={() => clearKey(profile)} disabled={!idle} className={dangerButton}>
+              清除
+            </button>
+          )}
+          <button
+            onClick={() => verifyKey(profile)}
+            disabled={!idle}
+            className={quietButton}
+            title="用这组配置当前生效的 key 发一个最小的请求：能用，或是网关拒绝的原因"
+          >
+            {profileBusy === `${profile.id}:verify` ? "验证中…" : "验证"}
+          </button>
+        </div>
+        <p className="text-xs text-zinc-400 mt-1 break-all">
+          保存到 {profile.keyEnv}
+          {shared.length > 0 && `，「${shared.map((p) => p.name).join("」「")}」共用这个值`}
+          {profile.keySource === "env" && "；后台保存的值优先于环境变量，清除后回到它"}
+          {profile.keySource === "none" && !profile.keyUnreadable && "；也可以在 .env 里放这个变量并重启 api 容器"}
+        </p>
+        {check?.checkedFor === checkedFor(profile) && (
+          <p
+            className={`text-xs mt-1 break-all ${check.ok ? "text-green-700 dark:text-green-400" : "text-red-600 dark:text-red-400"}`}
+          >
+            {check.ok ? "验证通过：" : "验证未通过："}
+            {check.message}
+          </p>
+        )}
+      </div>
+    );
+  };
+
   const storedModel = (list: LlmProfileList, id: string) =>
     list.profiles.find((p) => p.id === id)?.model ?? "";
 
   const activateProfile = (profile: LlmProfile) => {
-    if (
-      !profile.keySet &&
-      !confirm(
-        `「${profile.name}」的 key 未设置（环境变量 ${profile.keyEnv}），启用后生成会失败。仍要启用吗？`
-      )
-    ) {
-      return;
+    if (!profile.keySet) {
+      const why = profile.keyUnreadable
+        ? `保存的 key 无法解密（${profile.keyEnv}），需要重新填写`
+        : `key 未设置（${profile.keyEnv}）`;
+      if (!confirm(`「${profile.name}」的${why}，启用后生成会失败。仍要启用吗？`)) return;
     }
     return runProfileWrite(profile.id, async () => {
       await writeProfiles(`/${profile.id}/activate`, { method: "POST" });
@@ -357,6 +480,60 @@ export default function AdminPage() {
       setMessage(`「${profile.name}」的模型已设为 ${saved}，下一次生成立即生效`);
     });
 
+  // What a key check checked. A result is only shown while the profile still reads the
+  // same key and asks the same model.
+  const checkedFor = (profile: LlmProfile) =>
+    `${profile.keySource}|${profile.savedKeyHint ?? ""}|${profile.model}`;
+
+  const forgetCheck = (id: string) =>
+    setKeyChecks((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+
+  // Saves what is typed for the profile's variable, sealed. From then on it is what every
+  // profile reading that variable sends, without a restart. It is sent once, and cleared
+  // here as soon as it is saved: the panel only ever hears the last four characters back.
+  const saveKey = (profile: LlmProfile) => {
+    const key = (keyDrafts[profile.id] ?? "").trim();
+    if (!idle || key === "") return;
+    return runProfileWrite(`${profile.id}:key`, async () => {
+      await writeProfiles(`/${profile.id}/key`, { method: "PATCH", body: JSON.stringify({ key }) });
+      setKeyDrafts((prev) => ({ ...prev, [profile.id]: "" }));
+      forgetCheck(profile.id);
+      setMessage(`「${profile.name}」的 key 已保存到 ${profile.keyEnv}，下一次生成立即生效`);
+    });
+  };
+
+  // Forgets what is saved for the variable, in every profile reading it: the
+  // environment's value, if any, applies again.
+  const clearKey = (profile: LlmProfile) => {
+    const shared = (profiles?.profiles ?? []).filter((p) => p.keyEnv === profile.keyEnv && p.id !== profile.id);
+    const together =
+      shared.length > 0 ? `；「${shared.map((p) => p.name).join("」「")}」读的是同一个变量，也会一起清除` : "";
+    if (!confirm(`清除「${profile.name}」保存的 key${together}？清除后回到 .env 里的 ${profile.keyEnv}。`)) return;
+    return runProfileWrite(`${profile.id}:key`, async () => {
+      await writeProfiles(`/${profile.id}/key`, { method: "DELETE" });
+      forgetCheck(profile.id);
+      setMessage(`已清除「${profile.name}」保存的 key，回到 .env 里的 ${profile.keyEnv}`);
+    });
+  };
+
+  // Checks the key the profile would send — saved, or from the environment — by sending
+  // one smallest request. The answer is a status and the gateway's words, never the key.
+  const verifyKey = (profile: LlmProfile) =>
+    runProfileWrite(`${profile.id}:verify`, async () => {
+      forgetCheck(profile.id);
+      const res = await fetch(`/api/admin/llm/profiles/${profile.id}/verify`, {
+        method: "POST",
+        credentials: "include",
+      });
+      const data = (await res.json().catch(() => ({}))) as LlmKeyCheck & { error?: string };
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      setKeyChecks((prev) => ({ ...prev, [profile.id]: { ...data, checkedFor: checkedFor(profile) } }));
+    });
+
   const canCreateProfile =
     newProfile.name.trim() !== "" &&
     newProfile.baseUrl.trim() !== "" &&
@@ -364,15 +541,18 @@ export default function AdminPage() {
 
   const createProfile = () =>
     runProfileWrite(NEW_PROFILE_PICKER, async () => {
+      const key = newProfileKey.trim();
       const list = await writeProfiles("", {
         method: "POST",
-        body: JSON.stringify(newProfile),
+        body: JSON.stringify(key ? { ...newProfile, key } : newProfile),
       });
       const created = list.profiles.find((p) => !profiles?.profiles.some((known) => known.id === p.id));
       setNewProfile(EMPTY_DRAFT);
+      setNewProfileKey("");
       setLlmCatalog(null);
       setCatalogFor(null);
-      setMessage(created ? `已新建「${created.name}」；点它前面的单选框即可启用` : "已新建配置");
+      const withKey = created && key && hasSavedKey(created) ? "，key 已保存" : "";
+      setMessage(created ? `已新建「${created.name}」${withKey}；点它前面的单选框即可启用` : "已新建配置");
     });
 
   const startEdit = (profile: LlmProfile) => {
@@ -401,6 +581,10 @@ export default function AdminPage() {
       setMessage(`已删除「${profile.name}」`);
     });
   };
+
+  // The variable a new profile reads its key from, and who reads it already.
+  const newKeyEnv = newProfile.keyEnv.trim() || "LLM_API_KEY";
+  const newKeyShared = (profiles?.profiles ?? []).filter((p) => p.keyEnv === newKeyEnv);
 
   const createToken = async () => {
     if (!newTokenName.trim()) return;
@@ -561,13 +745,13 @@ export default function AdminPage() {
           <div className="p-4 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 space-y-4">
             <p className="text-xs text-zinc-400">
               多组 LLM 配置都留着，切换只改启用哪一组：下一次生成立即生效，不用改 .env、不用重启。
-              key 只放在环境变量里，这里只记变量名。
+              key 可以直接在这里填，保存后优先于 .env 里的同名变量；保存过的值只显示末 4 位，不会再显示明文。
             </p>
             {profiles && (
               <p className="text-xs text-zinc-500 dark:text-zinc-400 break-all">
                 当前生效：{profiles.effective.profile} · {profiles.effective.model} ·{" "}
                 {profiles.effective.baseUrl} · {profiles.effective.keyEnv}（
-                {profiles.effective.keySet ? "已设置" : "未设置"}）
+                {keyStateText(profiles.effective)}）
               </p>
             )}
             {profiles && profiles.activeProfileId === "" && (
@@ -579,6 +763,7 @@ export default function AdminPage() {
               {profiles?.profiles.map((profile) => {
                 const picker = profilePicker(profile.id);
                 const draft = modelDrafts[profile.id] ?? profile.model;
+                const key = keyBadge(profile);
                 return (
                   <div
                     key={profile.id}
@@ -608,11 +793,8 @@ export default function AdminPage() {
                         {profile.builtin ? "内置" : "自定义"}
                       </span>
                       {profile.active && <span className={badge("green")}>启用中</span>}
-                      <span
-                        className={badge(profile.keySet ? "gray" : "red")}
-                        title={`从环境变量 ${profile.keyEnv} 读取 key`}
-                      >
-                        {profile.keySet ? "key 已设置" : "key 未设置"} · {profile.keyEnv}
+                      <span className={badge(key.tone)} title={key.title}>
+                        {key.text}
                       </span>
                     </div>
                     {editingId === profile.id ? (
@@ -720,6 +902,7 @@ export default function AdminPage() {
                           )}
                         </div>
                         {catalogBlock(picker)}
+                        {keyRow(profile)}
                       </>
                     )}
                   </div>
@@ -758,6 +941,16 @@ export default function AdminPage() {
                   className={inputClass}
                 />
               </div>
+              <input
+                type="password"
+                value={newProfileKey}
+                onChange={(e) => setNewProfileKey(e.target.value)}
+                placeholder="key（可不填）：随配置一起保存，优先于环境变量"
+                aria-label="新配置的 key"
+                autoComplete="new-password"
+                spellCheck={false}
+                className={`${inputClass} w-full sm:col-span-2`}
+              />
               <div className="flex flex-wrap gap-2">
                 <button
                   onClick={createProfile}
@@ -777,9 +970,11 @@ export default function AdminPage() {
                   {catalogLoading === NEW_PROFILE_PICKER ? "枚举中…" : "从网关枚举"}
                 </button>
               </div>
-              <p className="text-xs text-zinc-400">
-                key 不在这里填：在 .env 里放一个 LLM_API_KEY 或 LLM_API_KEY_ 开头的变量并重启 api
-                容器，这里只记它的名字。
+              <p className="text-xs text-zinc-400 break-all">
+                key 可不填，只能是 LLM_API_KEY 或 LLM_API_KEY_ 开头的变量。填了就保存到 {newKeyEnv}
+                {newKeyShared.length > 0 && `，替换「${newKeyShared.map((p) => p.name).join("」「")}」现在用的 key`}
+                ；不填则在 .env 里放这个变量并重启 api 容器。枚举模型用的是已保存的 key 或环境变量，新填的
+                key 要新建后才用上。
               </p>
               {catalogBlock(NEW_PROFILE_PICKER, newProfile.baseUrl)}
             </div>

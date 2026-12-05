@@ -138,6 +138,17 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Migration: LLM key values saved from the admin panel. The api seals the value
+-- (AES-256-GCM, under a key derived from JWT_SECRET) before it gets here and keeps only
+-- the last four characters in the clear, as a hint. Its own table, apart from `settings`,
+-- which is read whole.
+CREATE TABLE IF NOT EXISTS llm_key_values (
+    name TEXT PRIMARY KEY,
+    sealed TEXT NOT NULL,
+    last_four TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- Migration: issued API tokens (hashed at rest; env LUMEN_POD_API_TOKEN stays valid)
 CREATE TABLE IF NOT EXISTS api_tokens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
