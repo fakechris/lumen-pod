@@ -1326,10 +1326,13 @@ impl Store {
     }
 
     /// Upsert user from Google OAuth. Does NOT block anyone.
-    /// - First human user in the system (no admin with google_sub yet, or empty users table) → role=admin, approved=true, all permissions=true
+    /// - No admin exists yet → this login becomes admin, approved, all permissions
     /// - Admin emails → role=admin, approved=true, all permissions=true
     /// - Invited emails → role=member, approved=true
     /// - Others → role=member, approved=false (pending)
+    ///
+    /// An admin row with a null google_sub still counts. Seeded admins have no
+    /// Google id until they sign in; that must not promote the next account.
     pub async fn upsert_user_google(
         &self,
         email: &str,
@@ -1343,16 +1346,16 @@ impl Store {
             return Err(PodError::InvalidInput("google_sub is empty".into()));
         }
 
-        let has_google_admin: bool = sqlx::query(
-            "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND google_sub IS NOT NULL) as exists",
+        let has_admin: bool = sqlx::query(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin') as exists",
         )
         .fetch_one(&self.pool)
         .await
         .map(|r| r.get::<bool, _>("exists"))
         .unwrap_or(false);
 
-        let is_admin = !has_google_admin
-            || admin_emails.iter().any(|e| e.eq_ignore_ascii_case(email));
+        let is_admin =
+            !has_admin || admin_emails.iter().any(|e| e.eq_ignore_ascii_case(email));
         let is_invited = self.is_email_invited(email).await.unwrap_or(false);
         let auto_approved = is_admin || is_invited;
 
@@ -2869,6 +2872,37 @@ mod tests {
         assert_eq!(restored, "google-sub-a");
 
         for email in [&email_a, &email_b] {
+            sqlx::query("DELETE FROM users WHERE email = $1")
+                .bind(email)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn existing_admin_without_google_sub_does_not_promote_the_next_login() {
+        let store = test_store().await;
+        let admin_email = format!("seed-{}@example.com", uuid::Uuid::new_v4());
+        let stranger = format!("stranger-{}@example.com", uuid::Uuid::new_v4());
+        let listed = format!("listed-{}@example.com", uuid::Uuid::new_v4());
+        store.seed_admin(&admin_email).await.unwrap();
+
+        let user = store
+            .upsert_user_google(&stranger, Some("S"), None, "google-sub-stranger", &[])
+            .await
+            .unwrap();
+        assert_eq!(user.role, UserRole::Member);
+        assert!(!user.approved);
+
+        let promoted = store
+            .upsert_user_google(&listed, Some("L"), None, "google-sub-listed", &[listed.clone()])
+            .await
+            .unwrap();
+        assert_eq!(promoted.role, UserRole::Admin);
+        assert!(promoted.approved);
+
+        for email in [&admin_email, &stranger, &listed] {
             sqlx::query("DELETE FROM users WHERE email = $1")
                 .bind(email)
                 .execute(store.pool())
