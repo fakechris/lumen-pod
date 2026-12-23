@@ -987,6 +987,18 @@ export default function EpisodeDetail({ id, initialTime }: { id: string; initial
   }, [episode]);
 
   if (loading) return <div className="min-h-screen flex items-center justify-center text-zinc-400">Loading...</div>;
+  if (error === "pending_approval") {
+    return (
+      <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 flex items-center justify-center px-4">
+        <div className="text-center">
+          <p className="text-4xl mb-4">🎙️</p>
+          <p className="text-zinc-600 dark:text-zinc-300 text-lg">账号正在等待管理员批准</p>
+          <p className="text-zinc-400 text-sm mt-2">批准后才能打开这一期。</p>
+          <Link href="/" className="inline-block mt-6 text-sm text-blue-600 hover:underline">返回首页</Link>
+        </div>
+      </div>
+    );
+  }
   if (error) return <div className="min-h-screen flex items-center justify-center text-red-500">{error}</div>;
   if (!episode) return null;
 
