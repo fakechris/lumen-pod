@@ -416,6 +416,10 @@ struct GoogleTokenResponse {
 
 #[derive(Deserialize)]
 struct GoogleUserInfo {
+    /// Google account id. The v2 userinfo endpoint names it `id`.
+    /// OpenID userinfo names the same value `sub`.
+    #[serde(default)]
+    id: String,
     #[serde(default)]
     sub: String,
     email: String,
@@ -423,6 +427,22 @@ struct GoogleUserInfo {
     name: Option<String>,
     #[serde(default)]
     picture: Option<String>,
+}
+
+impl GoogleUserInfo {
+    /// Account id to store in `users.google_sub`. Empty is refused: a blank
+    /// string is one unique value, so the second login would collide.
+    fn google_sub(&self) -> Result<&str, &'static str> {
+        let id = self.id.trim();
+        if !id.is_empty() {
+            return Ok(id);
+        }
+        let sub = self.sub.trim();
+        if !sub.is_empty() {
+            return Ok(sub);
+        }
+        Err("google user id is missing")
+    }
 }
 
 pub async fn google_callback(
@@ -490,6 +510,16 @@ pub async fn google_callback(
                 .into_response();
         }
     };
+    let google_sub = match user_info.google_sub() {
+        Ok(sub) => sub,
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({"error": format!("bad userinfo: {e}")})),
+            )
+                .into_response();
+        }
+    };
 
     // Let everyone in — admin/invited auto-approved, others pending
     let user = match state
@@ -498,7 +528,7 @@ pub async fn google_callback(
             &user_info.email,
             user_info.name.as_deref(),
             user_info.picture.as_deref(),
-            &user_info.sub,
+            google_sub,
             &state.auth.admin_emails,
         )
         .await
@@ -835,6 +865,35 @@ mod tests {
         let auth = auth_with_tokens(&["tok-a", "tok-b"]);
         assert!(matches_api_token(&auth, &headers_with_bearer("tok-b")));
         assert!(matches_api_token(&auth, &headers_with_bearer("tok-a")));
+    }
+
+    #[test]
+    fn v2_userinfo_uses_id_as_google_sub() {
+        let info: GoogleUserInfo = serde_json::from_str(
+            r#"{"id":"110169484474386276334","email":"a@example.com","verified_email":true,"name":"A","picture":"https://example/a"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.google_sub().unwrap(), "110169484474386276334");
+    }
+
+    #[test]
+    fn openid_userinfo_uses_sub_as_google_sub() {
+        let info: GoogleUserInfo = serde_json::from_str(
+            r#"{"sub":"110169484474386276334","email":"a@example.com","email_verified":true}"#,
+        )
+        .unwrap();
+        assert_eq!(info.google_sub().unwrap(), "110169484474386276334");
+    }
+
+    #[test]
+    fn userinfo_without_an_account_id_is_rejected() {
+        let missing: GoogleUserInfo =
+            serde_json::from_str(r#"{"email":"a@example.com","name":"A"}"#).unwrap();
+        assert!(missing.google_sub().is_err());
+
+        let blank: GoogleUserInfo =
+            serde_json::from_str(r#"{"id":"  ","sub":"","email":"a@example.com"}"#).unwrap();
+        assert!(blank.google_sub().is_err());
     }
 
     #[test]

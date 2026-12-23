@@ -192,3 +192,7 @@ CREATE INDEX IF NOT EXISTS idx_episodes_alt_sources ON episodes USING GIN (alt_s
 -- via JSONB containment — same pattern as alt_sources above.
 ALTER TABLE episodes ADD COLUMN IF NOT EXISTS content_keys JSONB NOT NULL DEFAULT '[]'::jsonb;
 CREATE INDEX IF NOT EXISTS idx_episodes_content_keys ON episodes USING GIN (content_keys jsonb_path_ops);
+
+-- Migration: a blank google_sub is one unique value, so the second Google
+-- login collided on users_google_sub_key. NULL may repeat; '' may not.
+UPDATE users SET google_sub = NULL WHERE google_sub = '';

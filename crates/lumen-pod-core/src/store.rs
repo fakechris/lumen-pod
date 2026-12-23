@@ -1338,6 +1338,11 @@ impl Store {
         google_sub: &str,
         admin_emails: &[String],
     ) -> PodResult<User> {
+        let google_sub = google_sub.trim();
+        if google_sub.is_empty() {
+            return Err(PodError::InvalidInput("google_sub is empty".into()));
+        }
+
         let has_google_admin: bool = sqlx::query(
             "SELECT EXISTS(SELECT 1 FROM users WHERE role = 'admin' AND google_sub IS NOT NULL) as exists",
         )
@@ -2803,6 +2808,73 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn second_google_user_stores_its_own_sub() {
+        let store = test_store().await;
+        let email_a = format!("google-a-{}@example.com", uuid::Uuid::new_v4());
+        let email_b = format!("google-b-{}@example.com", uuid::Uuid::new_v4());
+        let email_c = format!("google-c-{}@example.com", uuid::Uuid::new_v4());
+
+        let user_a = store
+            .upsert_user_google(&email_a, Some("A"), None, "google-sub-a", &[])
+            .await
+            .unwrap();
+        let user_b = store
+            .upsert_user_google(&email_b, Some("B"), None, "google-sub-b", &[])
+            .await
+            .unwrap();
+        assert_ne!(user_a.id, user_b.id);
+        assert_eq!(user_a.email, email_a);
+        assert_eq!(user_b.email, email_b);
+
+        let rejected = store
+            .upsert_user_google(&email_c, None, None, "  ", &[])
+            .await
+            .unwrap_err();
+        assert!(matches!(rejected, PodError::InvalidInput(_)));
+        assert!(store.get_user_by_email(&email_c).await.unwrap().is_none());
+
+        // The old callback stored '' for every account. Startup migration
+        // turns that into NULL so a later login can write the real id.
+        sqlx::query("UPDATE users SET google_sub = '' WHERE email = $1")
+            .bind(&email_a)
+            .execute(store.pool())
+            .await
+            .unwrap();
+        sqlx::raw_sql(include_str!("schema.sql"))
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let cleared: Option<String> =
+            sqlx::query_scalar("SELECT google_sub FROM users WHERE email = $1")
+                .bind(&email_a)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert!(cleared.is_none());
+
+        let again = store
+            .upsert_user_google(&email_a, Some("A"), None, "google-sub-a", &[])
+            .await
+            .unwrap();
+        assert_eq!(again.id, user_a.id);
+        let restored: String =
+            sqlx::query_scalar("SELECT google_sub FROM users WHERE email = $1")
+                .bind(&email_a)
+                .fetch_one(store.pool())
+                .await
+                .unwrap();
+        assert_eq!(restored, "google-sub-a");
+
+        for email in [&email_a, &email_b] {
+            sqlx::query("DELETE FROM users WHERE email = $1")
+                .bind(email)
+                .execute(store.pool())
+                .await
+                .unwrap();
+        }
     }
 
     #[tokio::test]
