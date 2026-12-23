@@ -329,19 +329,32 @@ export default function Home() {
       .catch(() => {});
   }, []);
 
+  const pending = Boolean(user && !user.approved);
+  // /api/me can still say approved when a later list call returns
+  // pending_approval (approval revoked between the two requests). Show the
+  // same waiting state instead of a blank list.
+  const awaiting = pending || error === "pending_approval";
+
   useEffect(() => {
-    if (!authLoading && user) {
-      fetchEpisodes("reset");
-      refreshTagCloud();
-    } else if (!authLoading) {
+    if (authLoading) return;
+    // Pending accounts are rejected by content APIs. Skip the list request so
+    // the page does not render the raw "pending_approval" error code.
+    if (!user || !user.approved) {
       setLoading(false);
+      setError(null);
+      setEpisodes([]);
+      setTotal(0);
+      setMyTagCloud([]);
+      return;
     }
+    fetchEpisodes("reset");
+    refreshTagCloud();
   }, [authLoading, user, fetchEpisodes, refreshTagCloud, filterMode, tagFilter, sortMode]);
 
   // Refresh the continue-listening strip whenever the user changes (also
   // after coming back from an episode — refetch on focus is cheap).
   useEffect(() => {
-    if (!user) { setContinueItems([]); return; }
+    if (!user?.approved) { setContinueItems([]); return; }
     let alive = true;
     getContinueListening().then((items) => { if (alive) setContinueItems(items); });
     const onFocus = () => getContinueListening().then((items) => { if (alive) setContinueItems(items); });
@@ -388,15 +401,19 @@ export default function Home() {
             <h1 className="text-xl font-bold text-zinc-900 dark:text-zinc-100">
               Lumen Pod
             </h1>
-            <span className="text-sm text-zinc-400">{total} episodes</span>
+            {!awaiting && (
+              <span className="text-sm text-zinc-400">{total} episodes</span>
+            )}
           </div>
           <div className="flex items-center gap-3">
-            <Link
-              href="/search"
-              className="px-3 py-1.5 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-colors"
-            >
-              🔍 Search
-            </Link>
+            {!awaiting && (
+              <Link
+                href="/search"
+                className="px-3 py-1.5 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-colors"
+              >
+                🔍 Search
+              </Link>
+            )}
             {authLoading ? null : user ? (
               <div className="flex items-center gap-2">
                 {user.role === "admin" && (
@@ -438,17 +455,17 @@ export default function Home() {
         </div>
       </header>
 
-      {user && !user.approved && (
+      {awaiting && (
         <div className="bg-amber-50 dark:bg-amber-950 border-b border-amber-200 dark:border-amber-800">
-          <div className="max-w-5xl mx-auto px-4 py-3 text-sm text-amber-700 dark:text-amber-400 text-center">
-            ⏳ Your account is pending admin approval. You can browse but some features are restricted.
+          <div className="max-w-5xl mx-auto px-4 py-3 text-sm text-amber-800 dark:text-amber-300 text-center">
+            账号正在等待管理员批准。批准后即可查看和添加内容。
           </div>
         </div>
       )}
 
       <main className="max-w-5xl mx-auto px-4 py-8">
         {/* URL Submit Box — shown to logged-in approved users */}
-        {user && user.approved && (
+        {user?.approved && !awaiting && (
           <div className="mb-8 p-5 rounded-2xl bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-sm">
             <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
               Add a Podcast or Video
@@ -460,7 +477,7 @@ export default function Home() {
           </div>
         )}
 
-        {continueItems.length > 0 && (
+        {continueItems.length > 0 && !awaiting && (
           <div className="mb-8">
             <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100 mb-3">
               ▶️ 继续收听
@@ -496,13 +513,20 @@ export default function Home() {
           </div>
         )}
 
-        {loading && (
+        {awaiting && (
+          <div className="text-center py-20">
+            <p className="text-4xl mb-4">🎙️</p>
+            <p className="text-zinc-600 dark:text-zinc-300 text-lg">节目列表会在批准后出现</p>
+            <p className="text-zinc-400 text-sm mt-2">现在还不能打开列表或添加内容。</p>
+          </div>
+        )}
+        {!awaiting && loading && (
           <div className="text-center py-20 text-zinc-400">Loading...</div>
         )}
-        {error && (
+        {!awaiting && error && (
           <div className="text-center py-20 text-red-500">Error: {error}</div>
         )}
-        {!loading && !error && episodes.length === 0 && (
+        {!awaiting && !loading && !error && episodes.length === 0 && (
           <div className="text-center py-20">
             <p className="text-4xl mb-4">🎙️</p>
             <p className="text-zinc-400 text-lg">
@@ -526,7 +550,7 @@ export default function Home() {
             )}
           </div>
         )}
-        {user && (
+        {user?.approved && !awaiting && (
           <div className="mb-4 flex items-center gap-2 flex-wrap text-sm">
             {([
               ["all", "全部"],
@@ -568,17 +592,19 @@ export default function Home() {
             </select>
           </div>
         )}
-        <div className="space-y-3">
-          {episodes.map((ep) => (
-            <EpisodeCard
-              key={ep.id}
-              episode={ep}
-              onToggleFavorite={handleToggleFavorite}
-              onRemoveMyTag={handleRemoveMyTag}
-            />
-          ))}
-        </div>
-        {!loading && !error && episodes.length > 0 && episodes.length < total && (
+        {!awaiting && (
+          <div className="space-y-3">
+            {episodes.map((ep) => (
+              <EpisodeCard
+                key={ep.id}
+                episode={ep}
+                onToggleFavorite={handleToggleFavorite}
+                onRemoveMyTag={handleRemoveMyTag}
+              />
+            ))}
+          </div>
+        )}
+        {!awaiting && !loading && !error && episodes.length > 0 && episodes.length < total && (
           <div className="mt-6 text-center">
             <button
               onClick={() => fetchEpisodes("more")}
