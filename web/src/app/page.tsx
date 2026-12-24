@@ -408,6 +408,14 @@ export default function Home() {
           <div className="flex items-center gap-3">
             {!awaiting && (
               <Link
+                href="/star-map"
+                className="px-3 py-1.5 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-colors"
+              >
+                ✨ 库星图
+              </Link>
+            )}
+            {!awaiting && (
+              <Link
                 href="/search"
                 className="px-3 py-1.5 text-sm rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-300 transition-colors"
               >
